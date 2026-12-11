@@ -1,0 +1,233 @@
+{
+  "mode": "remind",
+  "active_preset_id": "crown_mast_rh",
+  "burst_keys": [
+    "A",
+    "S",
+    "D",
+    "F",
+    "G"
+  ],
+  "web_port": 18642,
+  "key_hold_ms": 20,
+  "stage_settle_ms": 0,
+  "retry_ms": 100,
+  "max_retries": 6,
+  "cd_wait_max_s": 2,
+  "missing_wait_s": 0.35,
+  "fallback_if_unavailable": true,
+  "auto_reset_combat_s": 2.5,
+  "beep": false,
+  "window_keywords": [
+    "胜利女神",
+    "NIKKE"
+  ],
+  "overlay": {
+    "enabled": true,
+    "x_norm": 0.785,
+    "y_norm": 0.145,
+    "opacity": 0.8,
+    "width": 310,
+    "scale": 1
+  },
+  "presets": [
+    {
+      "id": "crown_mast_rh",
+      "name": "皇马小红帽 (2皇1马)",
+      "slots": {
+        "1": {
+          "name": "小美人鱼",
+          "stages": [
+            "B1"
+          ]
+        },
+        "2": {
+          "name": "皇冠",
+          "stages": [
+            "B2"
+          ]
+        },
+        "3": {
+          "name": "拉毗",
+          "stages": [
+            "B3"
+          ]
+        },
+        "4": {
+          "name": "小红帽",
+          "stages": [
+            "B1",
+            "B2",
+            "B3"
+          ]
+        },
+        "5": {
+          "name": "马斯特",
+          "stages": [
+            "B2"
+          ]
+        }
+      },
+      "rotations": {
+        "B1": [
+          1
+        ],
+        "B2": [
+          2,
+          2,
+          5
+        ],
+        "B3": [
+          3,
+          4
+        ]
+      }
+    },
+    {
+      "id": "crown_mast_std",
+      "name": "皇马通用队 (2皇1马)",
+      "slots": {
+        "1": {
+          "name": "B1辅助",
+          "stages": [
+            "B1"
+          ]
+        },
+        "2": {
+          "name": "皇冠",
+          "stages": [
+            "B2"
+          ]
+        },
+        "3": {
+          "name": "主C",
+          "stages": [
+            "B3"
+          ]
+        },
+        "4": {
+          "name": "副C",
+          "stages": [
+            "B3"
+          ]
+        },
+        "5": {
+          "name": "马斯特",
+          "stages": [
+            "B2"
+          ]
+        }
+      },
+      "rotations": {
+        "B1": [
+          1
+        ],
+        "B2": [
+          2,
+          2,
+          5
+        ],
+        "B3": [
+          3,
+          4
+        ]
+      }
+    },
+    {
+      "id": "right_first_b3",
+      "name": "指定先右后左 B3 队",
+      "slots": {
+        "1": {
+          "name": "1号B1",
+          "stages": [
+            "B1"
+          ]
+        },
+        "2": {
+          "name": "2号B2",
+          "stages": [
+            "B2"
+          ]
+        },
+        "3": {
+          "name": "3号B3左",
+          "stages": [
+            "B3"
+          ]
+        },
+        "4": {
+          "name": "4号B3右",
+          "stages": [
+            "B3"
+          ]
+        },
+        "5": {
+          "name": "5号轴外",
+          "stages": []
+        }
+      },
+      "rotations": {
+        "B1": [
+          1
+        ],
+        "B2": [
+          2
+        ],
+        "B3": [
+          4,
+          3
+        ]
+      }
+    },
+    {
+      "id": "rouge_crown_mast",
+      "name": "2号位B1 皇马队 (2皇1马)",
+      "slots": {
+        "1": {
+          "name": "1号位B3",
+          "stages": [
+            "B3"
+          ]
+        },
+        "2": {
+          "name": "2号位B1(鲁日)",
+          "stages": [
+            "B1"
+          ]
+        },
+        "3": {
+          "name": "3号位B3",
+          "stages": [
+            "B3"
+          ]
+        },
+        "4": {
+          "name": "4号位B2(皇冠)",
+          "stages": [
+            "B2"
+          ]
+        },
+        "5": {
+          "name": "5号位B2(马斯特)",
+          "stages": [
+            "B2"
+          ]
+        }
+      },
+      "rotations": {
+        "B1": [
+          2
+        ],
+        "B2": [
+          4,
+          4,
+          5
+        ],
+        "B3": [
+          1,
+          3
+        ]
+      }
+    }
+  ]
+}

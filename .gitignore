@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+*.tmp
+debug_stall.log
+debug_stall_strip.png
+samples/
+probe*.json
+dist/
+build/
+*.spec
