@@ -1,6 +1,7 @@
 import ctypes
 import os
 import subprocess
+import sys
 import threading
 import time
 from ctypes import wintypes
@@ -210,19 +211,38 @@ def is_admin() -> bool:
         return False
 
 
-def elevate_self(script_path: Path, extra_args: str = "") -> bool:
-    """Re-launch current Python script with UAC elevation. Returns True if child was launched."""
-    import sys
+def build_elevate_command(
+    script_path: Optional[Path] = None,
+    extra_args: str = "",
+    frozen: Optional[bool] = None,
+    executable: Optional[str] = None,
+) -> Tuple[str, str, str]:
+    """Build (target_exe, params, work_dir) for ShellExecuteW UAC elevation in source or frozen mode."""
+    is_frozen = bool(getattr(sys, "frozen", False)) if frozen is None else bool(frozen)
+    exe = str(executable or sys.executable)
+    extra = extra_args.strip()
 
-    params = f'"{script_path}" --no-admin'
-    if extra_args.strip():
-        params = f"{params} {extra_args.strip()}"
+    if is_frozen:
+        exe_path = Path(exe).resolve()
+        params = f"--no-admin {extra}" if extra else "--no-admin"
+        return str(exe_path), params, str(exe_path.parent)
+
+    if script_path is None:
+        raise ValueError("script_path is required when not frozen")
+    sp = Path(script_path).resolve()
+    params = f'"{sp}" --no-admin {extra}' if extra else f'"{sp}" --no-admin'
+    return exe, params, str(sp.parent)
+
+
+def elevate_self(script_path: Optional[Path] = None, extra_args: str = "") -> bool:
+    """Re-launch current script or packaged executable with UAC elevation. Returns True if child launched."""
+    target_exe, params, work_dir = build_elevate_command(script_path=script_path, extra_args=extra_args)
     rc = ctypes.windll.shell32.ShellExecuteW(
         None,
         "runas",
-        sys.executable,
+        target_exe,
         params,
-        str(script_path.parent),
+        work_dir,
         1,
     )
     return rc > 32

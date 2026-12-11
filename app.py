@@ -9,7 +9,7 @@ import time
 import traceback
 import urllib.request
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -26,6 +26,7 @@ from input_win32 import (
     VK_PRIOR,
     FastCapture,
     HotkeyPoller,
+    build_elevate_command,
     elevate_self,
     find_nikke_window,
     get_foreground_hwnd,
@@ -61,13 +62,42 @@ def play_beep(enabled: bool, freq: int, dur_ms: int = 65):
     threading.Thread(target=_run, daemon=True).start()
 
 
+def get_runtime_dirs() -> Tuple[Path, Path]:
+    """Return (writable_app_dir, bundled_resource_dir) for both source and frozen exe runs."""
+    if getattr(sys, "frozen", False):
+        app_dir = Path(sys.executable).resolve().parent
+        bundle_dir = Path(getattr(sys, "_MEIPASS", app_dir)).resolve()
+        return app_dir, bundle_dir
+    src_dir = Path(__file__).resolve().parent
+    return src_dir, src_dir
+
+
+def resolve_asset_path(app_dir: Path, bundle_dir: Path, rel_path: str) -> Path:
+    """Prefer external file next to executable/script, falling back to bundled PyInstaller resource."""
+    ext = app_dir / rel_path
+    if ext.exists():
+        return ext
+    return bundle_dir / rel_path
+
+
+def ensure_config_file(app_dir: Path, bundle_dir: Path) -> Path:
+    """Ensure writable config.json exists next to executable by copying bundled default if missing."""
+    cfg_path = app_dir / "config.json"
+    if not cfg_path.exists():
+        bundled = bundle_dir / "config.json"
+        if bundled.exists() and bundled.resolve() != cfg_path.resolve():
+            cfg_path.write_bytes(bundled.read_bytes())
+    return cfg_path
+
+
 def load_config(cfg_path: Path) -> Dict[str, Any]:
     return json.loads(cfg_path.read_text(encoding="utf-8"))
 
 
 # ---------------- --check Mode ----------------
 
-def run_check(base_dir: Path) -> int:
+def run_check(app_dir: Path, bundle_dir: Optional[Path] = None) -> int:
+    b_dir = bundle_dir if bundle_dir is not None else app_dir
     set_dpi_aware()
     ptr_bits = ctypes.sizeof(ctypes.c_void_p) * 8
     input_size = ctypes.sizeof(INPUT)
@@ -75,11 +105,30 @@ def run_check(base_dir: Path) -> int:
     if input_size != expected:
         raise AssertionError(f"Unexpected sizeof(INPUT)={input_size}, expected {expected}")
 
-    keycap_path = base_dir / "assets" / "keycap_ring.png"
+    keycap_path = resolve_asset_path(app_dir, b_dir, "assets/keycap_ring.png")
     if not keycap_path.exists():
         raise FileNotFoundError(f"Missing asset: {keycap_path}")
 
-    cfg = load_config(base_dir / "config.json")
+    import dxcam
+    assert hasattr(dxcam, "create"), "dxcam.create missing"
+
+    exe_s, p_s, _ = build_elevate_command(
+        script_path=Path("C:/t/app.py"),
+        extra_args="--open-ui",
+        frozen=False,
+        executable="C:/py/python.exe",
+    )
+    assert exe_s == "C:/py/python.exe" and "app.py" in p_s and "--no-admin --open-ui" in p_s
+    exe_f, p_f, _ = build_elevate_command(
+        script_path=None,
+        extra_args="--open-ui",
+        frozen=True,
+        executable="C:/t/NIKKE-Burst-Assist.exe",
+    )
+    assert exe_f.lower().endswith("nikke-burst-assist.exe") and p_f == "--no-admin --open-ui"
+
+    cfg_path = ensure_config_file(app_dir, b_dir)
+    cfg = load_config(cfg_path)
     engine = BurstRotationEngine(cfg)
     renderer = BurstOverlayRenderer()
     snap = engine.get_snapshot()
@@ -172,7 +221,7 @@ def run_check(base_dir: Path) -> int:
     assert cmd_rec is not None and cmd_rec["key"] == "A"
 
     # WebPanelServer smoke test on ephemeral port 0
-    srv = WebPanelServer(eng, base_dir / "config.json", port=0, reset_portraits_cb=None)
+    srv = WebPanelServer(eng, cfg_path, port=0, reset_portraits_cb=None)
     srv.start()
     try:
         with urllib.request.urlopen(srv.url, timeout=3) as resp:
@@ -202,23 +251,25 @@ def run_check(base_dir: Path) -> int:
     finally:
         srv.stop()
 
-    print(f"[自检通过] bits={ptr_bits} sizeof(INPUT)={input_size} overlay=({w}x{h} at {x},{y}) keys={keys} web=OK engine=OK")
+    frozen_flag = bool(getattr(sys, "frozen", False))
+    print(f"[自检通过] bits={ptr_bits} frozen={frozen_flag} sizeof(INPUT)={input_size} overlay=({w}x{h} at {x},{y}) keys={keys} web=OK engine=OK")
     return 0
 
 
 # ---------------- Live Mode ----------------
 
-def run_live(base_dir: Path, open_ui: bool = False) -> int:
+def run_live(app_dir: Path, bundle_dir: Optional[Path] = None, open_ui: bool = False) -> int:
+    b_dir = bundle_dir if bundle_dir is not None else app_dir
     set_dpi_aware()
     try:
         ctypes.windll.winmm.timeBeginPeriod(1)
     except Exception:
         pass
 
-    cfg_path = base_dir / "config.json"
+    cfg_path = ensure_config_file(app_dir, b_dir)
     cfg = load_config(cfg_path)
     engine = BurstRotationEngine(cfg)
-    vision = BurstVision(base_dir / "assets" / "keycap_ring.png")
+    vision = BurstVision(resolve_asset_path(app_dir, b_dir, "assets/keycap_ring.png"))
     capturer = FastCapture()
     renderer = BurstOverlayRenderer()
 
@@ -279,11 +330,11 @@ def run_live(base_dir: Path, open_ui: bool = False) -> int:
         ]
         for row in blackbox:
             lines.append(row)
-        (base_dir / "debug_stall.log").write_text("\n".join(lines), encoding="utf-8")
+        (app_dir / "debug_stall.log").write_text("\n".join(lines), encoding="utf-8")
         if strip_bgr is not None and strip_bgr.size > 0:
             ok, buf = cv2.imencode(".png", strip_bgr)
             if ok:
-                (base_dir / "debug_stall_strip.png").write_bytes(buf.tobytes())
+                (app_dir / "debug_stall_strip.png").write_bytes(buf.tobytes())
         print(f"[诊断黑匣子] 已保存 debug_stall.log ({reason})，反馈 Bug 时可附带此文件与 debug_stall_strip.png")
 
     try:
@@ -465,7 +516,14 @@ def run_live(base_dir: Path, open_ui: bool = False) -> int:
 
 
 def main() -> int:
-    base_dir = Path(__file__).resolve().parent
+    for _stream in (sys.stdout, sys.stderr):
+        if _stream is not None and not _stream.isatty() and hasattr(_stream, "reconfigure"):
+            try:
+                _stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+    app_dir, bundle_dir = get_runtime_dirs()
     parser = argparse.ArgumentParser(description="NIKKE PC 爆裂轴助手")
     parser.add_argument("--check", action="store_true", help="运行结构与渲染自检后退出")
     parser.add_argument("--no-admin", action="store_true", help="跳过自动管理员提权")
@@ -473,16 +531,17 @@ def main() -> int:
     args = parser.parse_args()
 
     if args.check:
-        return run_check(base_dir)
+        return run_check(app_dir, bundle_dir)
 
     if not args.no_admin and not is_admin():
         extra = "--open-ui" if args.open_ui else ""
-        if elevate_self(Path(__file__).resolve(), extra_args=extra):
+        script_target = None if getattr(sys, "frozen", False) else Path(__file__).resolve()
+        if elevate_self(script_target, extra_args=extra):
             return 0
         print("[警告] 未获得管理员权限，提权运行的 NIKKE 可能会拦截模拟按键！")
 
     try:
-        return run_live(base_dir, open_ui=args.open_ui)
+        return run_live(app_dir, bundle_dir, open_ui=args.open_ui)
     except Exception:
         traceback.print_exc()
         input("\n[出错] 按回车键关闭窗口...")
