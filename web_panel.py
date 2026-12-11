@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Optional, Tuple
 
 
-PANEL_VERSION = "2026-12-12-v3"
+PANEL_VERSION = "2026-12-12-v4"
 
 PANEL_HTML = r"""<!doctype html>
 <html lang="zh-CN">
@@ -117,6 +117,14 @@ PANEL_HTML = r"""<!doctype html>
     opacity: 0; pointer-events: none; transition: 0.2s;
   }
   .toast.show { opacity: 1; }
+  .footer {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 10px; padding: 12px 16px; background: var(--card); border: 1px solid var(--border);
+    border-radius: 14px; font-size: 12px; color: var(--muted);
+  }
+  .footer a { color: var(--accent); text-decoration: none; }
+  .footer a:hover { text-decoration: underline; }
+  .copy-btn { padding: 2px 7px; font-size: 11px; margin-left: 4px; }
 </style>
 </head>
 <body>
@@ -232,11 +240,20 @@ PANEL_HTML = r"""<!doctype html>
     <div class="status-pills" id="livePills"></div>
     <div class="log-box" id="logBox"></div>
   </div>
+  <div class="footer">
+    <div class="row" style="gap:12px">
+      <span>建议与 Bug 反馈：</span>
+      <span>QQ <b style="color:var(--text)">2661540317</b><button class="copy-btn" onclick="copyContact('2661540317', 'QQ')">复制</button></span>
+      <span>邮箱 <a href="mailto:2661540317@qq.com">2661540317@qq.com</a><button class="copy-btn" onclick="copyContact('2661540317@qq.com', '邮箱')">复制</button></span>
+      <a href="https://github.com/sleep-with-stars/nikke-burst-assist/issues" target="_blank" rel="noopener noreferrer">GitHub Issues</a>
+    </div>
+    <span>遇到识别异常或卡轴时，游戏内按 F9 生成诊断包并附带反馈</span>
+  </div>
 </div>
 <div id="toast" class="toast">已保存并生效</div>
 
 <script>
-const CLIENT_PANEL_VERSION = "2026-12-12-v3";
+const CLIENT_PANEL_VERSION = "2026-12-12-v4";
 let state = null;
 let draftCfg = null;
 let dirty = false;
@@ -249,6 +266,24 @@ function showToast(msg) {
   el.textContent = msg;
   el.classList.add('show');
   setTimeout(() => el.classList.remove('show'), 1800);
+}
+
+async function copyContact(text, label) {
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(text);
+    } else {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      document.body.removeChild(ta);
+    }
+    showToast(`已复制${label}：${text}`);
+  } catch (e) {
+    showToast(`复制失败，请手动复制：${text}`);
+  }
 }
 
 function getActivePreset() {

@@ -100,6 +100,8 @@ def run_check(base_dir: Path) -> int:
     html = render_panel_html()
     if "NIKKE 爆裂轴助手" not in html:
         raise AssertionError("Panel HTML missing expected title")
+    if "2661540317" not in html or "2661540317@qq.com" not in html:
+        raise AssertionError("Panel HTML missing author contact info")
 
     keys = {k: resolve_vk(k) for k in cfg.get("burst_keys", ["A", "S", "D", "F", "G"])}
     assert callable(open_url_in_foreground)
@@ -174,7 +176,8 @@ def run_check(base_dir: Path) -> int:
     srv.start()
     try:
         with urllib.request.urlopen(srv.url, timeout=3) as resp:
-            assert resp.status == 200 and "NIKKE 爆裂轴助手" in resp.read().decode("utf-8")
+            body = resp.read().decode("utf-8")
+            assert resp.status == 200 and "NIKKE 爆裂轴助手" in body and "2661540317" in body
         with urllib.request.urlopen(srv.url + "api/state", timeout=3) as resp:
             st = json.loads(resp.read().decode("utf-8"))
             assert resp.status == 200 and "panel_version" in st
@@ -244,7 +247,8 @@ def run_live(base_dir: Path, open_ui: bool = False) -> int:
     print(f"管理员权限 : {'是' if is_admin() else '否（若游戏提权运行，自动按键可能无效）'}")
     print(f"截屏后端   : {capturer.backend}")
     print(f"Web 配置面板: {web_srv.url}")
-    print("热键说明   : F8 切换提醒/自动 | F7 切预设 | F6 归零第1轮 | PgUp/PgDn 调轮 | F9 抓诊断包 | F10 打开配置面板 | End 退出\n")
+    print("热键说明   : F8 切换提醒/自动 | F7 切预设 | F6 归零第1轮 | PgUp/PgDn 调轮 | F9 抓诊断包 | F10 打开配置面板 | End 退出")
+    print("建议与反馈 : QQ 2661540317 | 邮箱 2661540317@qq.com | https://github.com/sleep-with-stars/nikke-burst-assist/issues\n")
 
     if open_ui:
         open_url_in_foreground(web_srv.url)
@@ -280,7 +284,7 @@ def run_live(base_dir: Path, open_ui: bool = False) -> int:
             ok, buf = cv2.imencode(".png", strip_bgr)
             if ok:
                 (base_dir / "debug_stall_strip.png").write_bytes(buf.tobytes())
-        print(f"[诊断黑匣子] 已保存 debug_stall.log ({reason})")
+        print(f"[诊断黑匣子] 已保存 debug_stall.log ({reason})，反馈 Bug 时可附带此文件与 debug_stall_strip.png")
 
     try:
         while True:

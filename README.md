@@ -65,6 +65,18 @@
 
 ---
 
+## 反馈与交流
+
+欢迎提交功能建议、配队适配需求或 Bug 反馈：
+
+- **QQ**：`2661540317`
+- **邮箱**：[2661540317@qq.com](mailto:2661540317@qq.com)
+- **GitHub Issues**：[提交 Issue](https://github.com/sleep-with-stars/nikke-burst-assist/issues)
+
+> 反馈识别异常或卡轴问题时，建议在游戏内按 **`F9`**，将目录中生成的 `debug_stall.log` 和 `debug_stall_strip.png` 一并发送，方便快速定位。
+
+---
+
 ## 开源协议
 
 本项目基于 [MIT License](LICENSE) 开源。
