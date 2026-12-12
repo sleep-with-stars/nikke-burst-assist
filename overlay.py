@@ -339,7 +339,10 @@ class BurstOverlayRenderer:
 
         # Mode pill
         if not in_combat:
-            m_txt, m_col = "待机", (148, 163, 184)
+            if bool(snapshot.get("paused_preserve", False)):
+                m_txt, m_col = "暂停", (251, 191, 36)
+            else:
+                m_txt, m_col = "待机", (148, 163, 184)
         elif mode == "auto":
             m_txt, m_col = "自动", (52, 211, 153)
         else:

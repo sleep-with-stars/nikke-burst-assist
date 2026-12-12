@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Optional, Tuple
 
 
-PANEL_VERSION = "2026-12-12-v10"
+PANEL_VERSION = "2026-12-12-v11"
 
 PANEL_HTML = r"""<!doctype html>
 <html lang="zh-CN">
@@ -291,7 +291,7 @@ PANEL_HTML = r"""<!doctype html>
 <div id="toast" class="toast">已保存并生效</div>
 
 <script>
-const CLIENT_PANEL_VERSION = "2026-12-12-v10";
+const CLIENT_PANEL_VERSION = "2026-12-12-v11";
 let state = null;
 let draftCfg = null;
 let dirty = false;
@@ -778,7 +778,7 @@ function updateLiveUI(s) {
   pills.innerHTML = `
     <span class="pill">游戏窗口: ${winTxt}</span>
     ${backendPill}
-    <span class="pill">战斗: ${s.in_combat ? '局内' : '待机'}</span>
+    <span class="pill">战斗: ${s.in_combat ? '局内' : (s.paused_preserve ? `暂停/暂离(保留第${s.round_num}轮)` : '待机')}</span>
     <span class="pill">阶段: ${s.stage}</span>
     <span class="pill">头像识别: ${portraitTxt}</span>
     <span class="pill">弹窗槽位: ${cardsTxt}</span>

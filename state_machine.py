@@ -2,9 +2,9 @@ import copy
 import threading
 from collections import deque
 from datetime import datetime
-from typing import Any, Deque, Dict, List, Optional
+from typing import Any, Deque, Dict, List, Optional, Tuple
 
-from vision import BurstCard, FrameAnalysis
+from vision import BurstCard, FrameAnalysis, compare_timer_patches, timer_patch_zero_flags
 
 STAGES = ("B1", "B2", "B3")
 
@@ -55,6 +55,21 @@ class BurstRotationEngine:
             "vis_ms": 0.0,
         }
         self._update_info: Dict[str, Any] = {}
+
+        # Battle session tracking for pause/resume vs restart/new-battle detection
+        self._battle_active: bool = False
+        self._battle_elapsed_s: float = 0.0
+        self._last_combat_ts: Optional[float] = None
+        self._battle_start_patches: List[Any] = []
+        self._session_start_patches: List[Any] = []
+        self._recent_timer_patches: Deque[Any] = deque(maxlen=4)
+        self._awaiting_resume_check: bool = False
+        self._gap_duration_s: float = 0.0
+        self._resume_enter_ts: Optional[float] = None
+        self._resume_first_patch: Any = None
+        self._resume_first_patch_ts: float = 0.0
+        self._non_combat_logged: bool = False
+        self._last_client_size: Optional[Tuple[int, int]] = None
 
     def _log(self, kind: str, text: str):
         self.last_action_text = text
@@ -143,6 +158,11 @@ class BurstRotationEngine:
         vis_ms: float = 0.0,
     ):
         with self._lock:
+            if rect and len(rect) >= 4:
+                cur_size = (int(rect[2]), int(rect[3]))
+                if cur_size != self._last_client_size:
+                    self._last_client_size = cur_size
+                    self._session_start_patches.clear()
             self._window_status = {
                 "found": bool(found),
                 "title": title,
@@ -151,6 +171,93 @@ class BurstRotationEngine:
                 "backend": str(backend or ""),
                 "vis_ms": round(float(vis_ms), 1),
             }
+
+    def _clear_battle_session_locked(
+        self,
+        clear_recent: bool = True,
+        clear_starts: bool = True,
+    ):
+        self.round_num = 1
+        self.in_full_burst_latched = False
+        self.fb_enter_ts = None
+        self.fb_exit_ts = None
+        self.stage_locked = False
+        self._awaiting_resume_check = False
+        self._resume_enter_ts = None
+        self._resume_first_patch = None
+        self._resume_first_patch_ts = 0.0
+        if clear_recent:
+            self._battle_active = False
+            self._battle_elapsed_s = 0.0
+            self._last_combat_ts = None
+            self._recent_timer_patches.clear()
+        if clear_starts:
+            self._battle_start_patches.clear()
+
+    def _reset_battle_state_locked(
+        self,
+        invalidate_portraits: bool,
+        reason: str,
+        log_kind: str = "reset",
+    ):
+        self._clear_battle_session_locked(clear_recent=True, clear_starts=True)
+        self._combat_reset_done = True
+        if invalidate_portraits:
+            self._invalidate_portraits_locked()
+        self._log(log_kind, reason)
+
+    def _record_timer_patch_locked(self, patch: Any, now: float):
+        if patch is None or self._awaiting_resume_check:
+            return
+        if not self._recent_timer_patches or compare_timer_patches(self._recent_timer_patches[-1][1], patch)["full"] < 0.90:
+            self._recent_timer_patches.append((now, patch))
+        else:
+            self._recent_timer_patches[-1] = (now, patch)
+        if (
+            self.round_num == 1
+            and not self.in_full_burst_latched
+            and self._battle_elapsed_s <= 4.5
+            and len(self._battle_start_patches) < 5
+        ):
+            if not self._battle_start_patches or compare_timer_patches(self._battle_start_patches[-1], patch)["full"] < 0.90:
+                self._battle_start_patches.append(patch)
+                if len(self._battle_start_patches) <= 2 and len(self._session_start_patches) < 8:
+                    if not any(compare_timer_patches(sp, patch)["full"] >= 0.88 for sp in self._session_start_patches):
+                        self._session_start_patches.append(patch)
+
+    def _evaluate_resume_patch_locked(self, patch: Any) -> Tuple[str, str]:
+        if not self._recent_timer_patches:
+            return ("resume", "无历史计时基线")
+
+        latest_ts, latest_patch = self._recent_timer_patches[-1]
+        near_recent = [p for (t, p) in self._recent_timer_patches if (latest_ts - t) <= 2.5]
+        if not near_recent:
+            near_recent = [latest_patch]
+
+        recent_scores = [compare_timer_patches(rp, patch) for rp in near_recent]
+        recent_full = max(sc["full"] for sc in recent_scores)
+        recent_prefix3 = max(sc["prefix3"] for sc in recent_scores)
+        recent_m2 = max(sc["m2"] for sc in recent_scores)
+
+        starts = self._battle_start_patches + self._session_start_patches
+        best_start_full = max((compare_timer_patches(sp, patch)["full"] for sp in starts), default=0.0)
+
+        prev_s1_z, prev_s2_z = timer_patch_zero_flags(latest_patch)
+        now_s1_z, now_s2_z = timer_patch_zero_flags(patch)
+        prev_is_00 = prev_s1_z and prev_s2_z
+        now_is_00 = now_s1_z and now_s2_z
+
+        if recent_full >= 0.85:
+            return ("resume", f"计时一致({recent_full:.2f})")
+        if best_start_full >= 0.85 and recent_full < 0.80:
+            return ("reset", f"匹配开局时间({best_start_full:.2f})")
+        if recent_prefix3 >= 0.85:
+            return ("resume", f"跨秒续战({recent_prefix3:.2f})")
+        if recent_m2 >= 0.82 and ((prev_s2_z and not now_s2_z) or self._gap_duration_s <= 10.0):
+            return ("resume", f"同分钟续战(m2={recent_m2:.2f})")
+        if prev_is_00 and not now_is_00:
+            return ("resume", "整分钟边界续战(:00->:59)")
+        return ("reset", f"计时跳变(full={recent_full:.2f}, m2={recent_m2:.2f})")
 
     def update_release_info(self, info: Dict[str, Any]):
         with self._lock:
@@ -195,18 +302,83 @@ class BurstRotationEngine:
 
                 if self.non_combat_since is None:
                     self.non_combat_since = now
-                if not self._combat_reset_done and (now - self.non_combat_since) >= auto_reset_s:
-                    self.round_num = 1
-                    self.in_full_burst_latched = False
-                    self.fb_enter_ts = None
-                    self.fb_exit_ts = None
-                    self._invalidate_portraits_locked()
-                    self._combat_reset_done = True
-                    self._log("reset", "脱战归零至第 1 轮")
+                    self._non_combat_logged = False
+                    if self._battle_active:
+                        self._awaiting_resume_check = True
+                        self._resume_enter_ts = None
+                        self._resume_first_patch = None
+                        self._resume_first_patch_ts = 0.0
+
+                if not self._recent_timer_patches:
+                    if not self._combat_reset_done and auto_reset_s > 0 and (now - self.non_combat_since) >= auto_reset_s:
+                        self._reset_battle_state_locked(
+                            invalidate_portraits=True,
+                            reason="脱战归零至第 1 轮",
+                        )
+                elif self._battle_active and (now - self.non_combat_since) >= 0.8:
+                    self.last_action_text = f"暂停/脱战中（保留第 {self.round_num} 轮，继续不归零，重开自动归零）"
+                    if not self._non_combat_logged:
+                        self._non_combat_logged = True
+                        self._log("pause", f"暂停/暂离战斗（保留第 {self.round_num} 轮）")
                 return None
 
-            self.non_combat_since = None
-            self._combat_reset_done = False
+            if self.non_combat_since is not None:
+                self._gap_duration_s = max(0.0, now - self.non_combat_since)
+                self.non_combat_since = None
+                self._non_combat_logged = False
+                self._resume_enter_ts = now
+                self._resume_first_patch = None
+                self._resume_first_patch_ts = 0.0
+                if self._gap_duration_s < 0.8:
+                    self._awaiting_resume_check = False
+
+            if self._awaiting_resume_check:
+                if analysis.stage in ("B1", "B2", "B3", "FULL_BURST"):
+                    self._awaiting_resume_check = False
+                    self._log("resume", f"检测到爆裂阶段({analysis.stage})，继续战斗保留第 {self.round_num} 轮")
+                elif analysis.portraits_changed:
+                    self._reset_battle_state_locked(
+                        invalidate_portraits=True,
+                        reason="检测到阵容变更/新战斗，归零至第 1 轮",
+                    )
+                elif analysis.timer_patch is not None:
+                    if self._resume_first_patch is None:
+                        self._resume_first_patch = analysis.timer_patch
+                        self._resume_first_patch_ts = now
+                    elif (now - self._resume_first_patch_ts) >= 0.08:
+                        pair_sc = compare_timer_patches(self._resume_first_patch, analysis.timer_patch)
+                        if pair_sc["prefix3"] >= 0.80:
+                            decision, reason_txt = self._evaluate_resume_patch_locked(analysis.timer_patch)
+                            if decision == "reset":
+                                self._reset_battle_state_locked(
+                                    invalidate_portraits=True,
+                                    reason=f"检测到重开/新战斗（{reason_txt}），自动归零至第 1 轮",
+                                )
+                                self._record_timer_patch_locked(analysis.timer_patch, now)
+                            else:
+                                self._awaiting_resume_check = False
+                                self._log(
+                                    "resume",
+                                    f"继续战斗，保留第 {self.round_num} 轮（暂离 {self._gap_duration_s:.1f}s，{reason_txt}）",
+                                )
+                                self._record_timer_patch_locked(analysis.timer_patch, now)
+                        else:
+                            self._resume_first_patch = analysis.timer_patch
+                            self._resume_first_patch_ts = now
+                elif self._resume_enter_ts is not None and (now - self._resume_enter_ts) >= 1.2:
+                    self._awaiting_resume_check = False
+                    self._log("resume", f"恢复战斗（计时读数超时，保留第 {self.round_num} 轮）")
+
+            if not self._awaiting_resume_check:
+                if self._last_combat_ts is not None:
+                    self._battle_elapsed_s += min(0.5, max(0.0, now - self._last_combat_ts))
+                self._last_combat_ts = now
+                if self.round_num > 1 or self.in_full_burst_latched or self._battle_elapsed_s >= 3.0:
+                    self._battle_active = True
+                self._combat_reset_done = False
+                self._record_timer_patch_locked(analysis.timer_patch, now)
+            else:
+                self._last_combat_ts = now
 
             # Full burst round counter latch
             if analysis.stage == "FULL_BURST":
@@ -216,6 +388,7 @@ class BurstRotationEngine:
                 if not self.in_full_burst_latched and (now - self.fb_enter_ts) >= 0.15:
                     self.in_full_burst_latched = True
                     self.round_num += 1
+                    self._battle_active = True
                     self._log("round", f"进入全爆裂，轮次推进到第 {self.round_num} 轮")
             else:
                 self.fb_enter_ts = None
@@ -407,6 +580,7 @@ class BurstRotationEngine:
                 "stage": an.stage,
                 "block_reason": self.last_block_reason,
                 "in_combat": an.in_combat,
+                "paused_preserve": bool((not an.in_combat) and self._battle_active and self._awaiting_resume_check),
                 "game_auto_burst_on": an.game_auto_burst_on,
                 "fb_ratio": an.fb_ratio,
                 "has_slide_gap": an.has_slide_gap,
@@ -437,8 +611,7 @@ class BurstRotationEngine:
             self.config = merged
             self.mode = mode
             if merged.get("active_preset_id") != old_preset_id:
-                self.round_num = 1
-                self.stage_locked = False
+                self._clear_battle_session_locked(clear_recent=True, clear_starts=True)
                 self._invalidate_portraits_locked()
                 self._log("preset", f"切换配队: {self.get_active_preset().get('name')}")
             else:
@@ -468,9 +641,8 @@ class BurstRotationEngine:
 
     def reset_round(self) -> int:
         with self._lock:
-            self.round_num = 1
-            self.in_full_burst_latched = False
-            self.stage_locked = False
+            out_of_combat = not self.last_analysis.in_combat
+            self._clear_battle_session_locked(clear_recent=out_of_combat, clear_starts=out_of_combat)
             self._log("reset", "手动归零 -> 第 1 轮")
             return self.round_num
 
@@ -479,8 +651,7 @@ class BurstRotationEngine:
             for p in self.config.get("presets", []):
                 if p.get("id") == preset_id:
                     self.config["active_preset_id"] = preset_id
-                    self.round_num = 1
-                    self.stage_locked = False
+                    self._clear_battle_session_locked(clear_recent=True, clear_starts=True)
                     self._invalidate_portraits_locked()
                     self._log("preset", f"切换配队: {p.get('name')}")
                     return p
@@ -499,8 +670,7 @@ class BurstRotationEngine:
                     break
             nxt = presets[idx]
             self.config["active_preset_id"] = nxt.get("id")
-            self.round_num = 1
-            self.stage_locked = False
+            self._clear_battle_session_locked(clear_recent=True, clear_starts=True)
             self._invalidate_portraits_locked()
             self._log("preset", f"切换配队: {nxt.get('name')}")
             return nxt

@@ -44,6 +44,91 @@ class FrameAnalysis:
     portraits_ready: bool = False
     portraits_verified: bool = False
     stage_counts: Dict[str, int] = field(default_factory=dict)
+    timer_patch: Optional[np.ndarray] = field(default=None, repr=False)
+    portraits_changed: bool = False
+
+
+def _ncc_box(
+    a: np.ndarray,
+    b: np.ndarray,
+    y0: int,
+    y1: int,
+    x0: int,
+    x1: int,
+    pad_x: int = 2,
+    pad_y: int = 2,
+) -> float:
+    t = a[y0:y1, x0:x1]
+    sy0 = max(0, y0 - pad_y)
+    sy1 = min(b.shape[0], y1 + pad_y)
+    sx0 = max(0, x0 - pad_x)
+    sx1 = min(b.shape[1], x1 + pad_x)
+    s_area = b[sy0:sy1, sx0:sx1]
+    if (
+        t.size == 0
+        or s_area.size == 0
+        or s_area.shape[0] < t.shape[0]
+        or s_area.shape[1] < t.shape[1]
+        or float(t.std()) < 5.0
+        or float(s_area.std()) < 5.0
+    ):
+        return 0.0
+    return float(cv2.matchTemplate(s_area, t, cv2.TM_CCOEFF_NORMED).max())
+
+
+def compare_timer_patches(
+    patch_a: Optional[np.ndarray], patch_b: Optional[np.ndarray]
+) -> Dict[str, float]:
+    """Compare two normalized 24x52 uint8 timer patches with ±2px shift tolerance."""
+    if (
+        patch_a is None
+        or patch_b is None
+        or patch_a.shape != (24, 52)
+        or patch_b.shape != (24, 52)
+    ):
+        return {"full": 0.0, "prefix3": 0.0, "m2": 0.0, "s1": 0.0, "s2": 0.0}
+    return {
+        "full": round(_ncc_box(patch_a, patch_b, 3, 21, 3, 49), 4),
+        "prefix3": round(_ncc_box(patch_a, patch_b, 3, 21, 3, 36), 4),
+        "m2": round(_ncc_box(patch_a, patch_b, 3, 21, 13, 24), 4),
+        "s1": round(_ncc_box(patch_a, patch_b, 3, 21, 26, 37), 4),
+        "s2": round(_ncc_box(patch_a, patch_b, 3, 21, 37, 49), 4),
+    }
+
+
+def timer_patch_zero_flags(patch: Optional[np.ndarray]) -> Tuple[bool, bool]:
+    """Detect whether seconds tens (S1) and ones (S2) digits match the frame's own M1 '0' digit."""
+    if patch is None or patch.shape != (24, 52):
+        return False, False
+    sub = patch[2:22, 1:18]
+    bw = (sub > 105).astype(np.uint8)
+    n, _, stats, _ = cv2.connectedComponentsWithStats(bw)
+    cands = []
+    for i in range(1, n):
+        cx, cy, cw, ch, _ = stats[i]
+        if ch >= 7 and 4 <= cw <= 14:
+            cands.append((int(cx), int(cy), int(cw), int(ch)))
+    if not cands:
+        return False, False
+    cands.sort(key=lambda t: t[0])
+    cx, cy, cw, ch = cands[0]
+    gx0, gy0 = 1 + cx, 2 + cy
+    gx1, gy1 = gx0 + cw, gy0 + ch
+    tmpl = patch[gy0:gy1, gx0:gx1]
+    if tmpl.size == 0 or float(tmpl.std()) < 5.0:
+        return False, False
+
+    def _matches(x0: int, x1: int) -> bool:
+        area = patch[max(0, gy0 - 2) : min(24, gy1 + 2), x0:x1]
+        if (
+            area.shape[0] < tmpl.shape[0]
+            or area.shape[1] < tmpl.shape[1]
+            or float(area.std()) < 5.0
+        ):
+            return False
+        return float(cv2.matchTemplate(area, tmpl, cv2.TM_CCOEFF_NORMED).max()) >= 0.82
+
+    return _matches(24, 39), _matches(36, 52)
 
 
 def _clamp(v: int, lo: int, hi: int) -> int:
@@ -67,6 +152,9 @@ class BurstVision:
         self._scaled_ring_key: Optional[int] = None
         self._scaled_ring: Optional[np.ndarray] = None
         self._scaled_mask: Optional[np.ndarray] = None
+        self._ring_ncc_key: Optional[int] = None
+        self._ring_ncc_data: Optional[Tuple[int, int, np.ndarray, np.ndarray, np.ndarray, bool]] = None
+        self._ring_flat_cache: Dict[Tuple[int, int, int], np.ndarray] = {}
 
         self._pause_base = np.zeros((48, 50), dtype=np.uint8)
         self._pause_base[10:38, 16:21] = 180
@@ -83,6 +171,12 @@ class BurstVision:
         self._combat_enter_ts: Optional[float] = None
         self.portrait_revision: int = 0
         self.last_game_auto_burst_on: bool = False
+        self._was_in_combat: bool = False
+        self._last_timer_extract_ts: float = -10.0
+        self._resume_sample_until: float = 0.0
+        self._last_portrait_diff_ts: float = -10.0
+        self._portrait_diff_window_until: float = 0.0
+        self._portrait_diff_done: bool = False
 
     @staticmethod
     def _load_keycap_ring(path: Path) -> Tuple[np.ndarray, np.ndarray]:
@@ -114,6 +208,55 @@ class BurstVision:
             self._scaled_ring_key = ch
         return self._scaled_ring, self._scaled_mask
 
+    def _get_keycap_ncc(self, ch: int) -> Tuple[int, int, np.ndarray, np.ndarray, np.ndarray, bool]:
+        if self._ring_ncc_key != ch or self._ring_ncc_data is None:
+            ds2 = ch >= 900
+            scale = (0.5 if ds2 else 1.0) * (ch / REF_H)
+            min_sz = 10 if ds2 else 14
+            tw = max(min_sz, int(round(self.keycap_base.shape[1] * scale)))
+            th = max(min_sz, int(round(self.keycap_base.shape[0] * scale)))
+            ring_f = cv2.resize(self.keycap_base, (tw, th), interpolation=cv2.INTER_AREA).astype(np.float32)
+            mask_b = cv2.resize(self.keycap_mask_base, (tw, th), interpolation=cv2.INTER_NEAREST) > 127
+            tm_vals = ring_f[mask_b]
+            if tm_vals.size > 0:
+                tm_vals = tm_vals - float(tm_vals.mean())
+                norm = float(np.linalg.norm(tm_vals))
+                tm_unit = (tm_vals / max(1e-6, norm)).astype(np.float32)
+            else:
+                tm_unit = np.zeros((0,), dtype=np.float32)
+            my, mx = np.nonzero(mask_b)
+            self._ring_ncc_data = (th, tw, my, mx, tm_unit, ds2)
+            self._ring_ncc_key = ch
+            self._ring_flat_cache.clear()
+        return self._ring_ncc_data
+
+    def _match_keycap_fast(self, kroi_bgr: np.ndarray, ch: int) -> float:
+        th, tw, my, mx, tm_unit, ds2 = self._get_keycap_ncc(ch)
+        if tm_unit.size == 0:
+            return 0.0
+        src = kroi_bgr[::2, ::2] if ds2 else kroi_bgr
+        g = cv2.cvtColor(src, cv2.COLOR_BGR2GRAY)
+        gh, gw = g.shape[:2]
+        if gh < th or gw < tw:
+            return 0.0
+        ckey = (ch, gh, gw)
+        fidx = self._ring_flat_cache.get(ckey)
+        if fidx is None:
+            ny = gh - th + 1
+            nx = gw - tw + 1
+            oy = np.arange(ny)[:, None, None] + my[None, None, :]
+            ox = np.arange(nx)[None, :, None] + mx[None, None, :]
+            fidx = (oy * gw + ox).ravel()
+            self._ring_flat_cache[ckey] = fidx
+        P = g.ravel()[fidx].reshape(-1, int(tm_unit.size)).astype(np.float32)
+        P -= P.mean(axis=1, keepdims=True)
+        norms = np.sqrt(np.einsum("ij,ij->i", P, P))
+        dots = P @ tm_unit
+        valid = norms > 1e-5
+        if not valid.any():
+            return 0.0
+        return float((dots[valid] / norms[valid]).max())
+
     def _get_scaled_pause(self, ch: int) -> Tuple[np.ndarray, bool]:
         if self._scaled_pause_key != ch or self._scaled_pause is None:
             s = ch / REF_H
@@ -138,6 +281,27 @@ class BurstVision:
         strip_h = min(ch, max(1, int(round(1280 * s))))
         return strip_x0, 0, strip_w, strip_h
 
+    @staticmethod
+    def get_auto_burst_roi_bounds(cw: int, ch: int) -> Tuple[int, int, int, int]:
+        """Return (x0, y0, w, h) covering the top-left game AUTO burst button."""
+        s = ch / REF_H
+        x0 = _clamp(int(round(95 * s)), 0, max(0, cw - 1))
+        y0 = _clamp(int(round(18 * s)), 0, max(0, ch - 1))
+        x1 = _clamp(int(round(235 * s)), x0 + 1, cw)
+        y1 = _clamp(int(round(76 * s)), y0 + 1, ch)
+        return x0, y0, max(1, x1 - x0), max(1, y1 - y0)
+
+    def update_auto_burst_from_roi(self, auto_roi_bgr: Optional[np.ndarray], ch: int) -> bool:
+        if auto_roi_bgr is None or auto_roi_bgr.size == 0 or ch <= 0:
+            return self.last_game_auto_burst_on
+        s = ch / REF_H
+        ahsv = cv2.cvtColor(auto_roi_bgr, cv2.COLOR_BGR2HSV)
+        auto_orange = int(
+            ((ahsv[:, :, 0] >= 8) & (ahsv[:, :, 0] <= 26) & (ahsv[:, :, 1] > 140) & (ahsv[:, :, 2] > 140)).sum()
+        )
+        self.last_game_auto_burst_on = auto_orange >= int(round(150 * s * s))
+        return self.last_game_auto_burst_on
+
     def reset_portraits(self):
         self.slot_portraits.clear()
         self._portrait_quality.clear()
@@ -147,6 +311,8 @@ class BurstVision:
         self.portraits_verified = False
         self._combat_enter_ts = None
         self.portrait_revision += 1
+        self._last_portrait_diff_ts = -10.0
+        self._portrait_diff_done = False
 
     def _detect_hp_segments(self, frame_bgr: np.ndarray, s: float) -> Dict[int, Tuple[int, int, int]]:
         """Locate bottom squad HP bars and map them by expected slot center."""
@@ -420,41 +586,111 @@ class BurstVision:
                 card.matched_slot = best_sl
                 card.match_score = round(best_v, 3)
 
-    def _check_in_combat_strip(self, strip_bgr: np.ndarray, full_cw: int, full_ch: int, strip_x0: int) -> bool:
+    def _find_pause_anchor_strip(
+        self, strip_bgr: np.ndarray, full_cw: int, full_ch: int, strip_x0: int
+    ) -> Optional[Tuple[int, int]]:
         s = full_ch / REF_H
-        pause_roi = _crop_norm(
-            strip_bgr,
-            full_cw - 105 * s - strip_x0,
-            8 * s,
-            full_cw - 2 * s - strip_x0,
-            98 * s,
-        )
+        roi_x0 = _clamp(int(round(full_cw - 105 * s - strip_x0)), 0, strip_bgr.shape[1])
+        roi_x1 = _clamp(int(round(full_cw - 2 * s - strip_x0)), roi_x0, strip_bgr.shape[1])
+        roi_y0 = _clamp(int(round(8 * s)), 0, strip_bgr.shape[0])
+        roi_y1 = _clamp(int(round(98 * s)), roi_y0, strip_bgr.shape[0])
+        pause_roi = strip_bgr[roi_y0:roi_y1, roi_x0:roi_x1]
         if pause_roi.size == 0:
-            return False
+            return None
         pause_tmpl, downsample_2x = self._get_scaled_pause(full_ch)
         th, tw = pause_tmpl.shape[:2]
         roi_src = pause_roi[::2, ::2] if downsample_2x else pause_roi
         p_gray = cv2.cvtColor(roi_src, cv2.COLOR_BGR2GRAY)
         if p_gray.shape[0] < th or p_gray.shape[1] < tw:
-            return False
+            return None
 
         res = cv2.matchTemplate(p_gray, pause_tmpl, cv2.TM_CCOEFF_NORMED)
         _, max_val, _, max_loc = cv2.minMaxLoc(res)
         if max_val < 0.65:
-            return False
+            return None
         px, py = max_loc
         patch = p_gray[py : py + th, px : px + tw]
         p_min = float(patch.min())
         p_max = float(patch.max())
         contrast = p_max - p_min
         if contrast < 45.0:
-            return False
+            return None
         median_v = float(np.median(patch))
         if median_v >= 115.0:
-            return False
+            return None
         dark_frac = float((patch < (p_min + 0.42 * contrast)).mean())
         bright_frac = float((patch > (p_min + 0.50 * contrast)).mean())
-        return bool(dark_frac >= 0.55 and 0.03 <= bright_frac <= 0.38)
+        if not (dark_frac >= 0.55 and 0.03 <= bright_frac <= 0.38):
+            return None
+        scale_ds = 2 if downsample_2x else 1
+        return (roi_x0 + px * scale_ds, roi_y0 + py * scale_ds)
+
+    def _check_in_combat_strip(self, strip_bgr: np.ndarray, full_cw: int, full_ch: int, strip_x0: int) -> bool:
+        return self._find_pause_anchor_strip(strip_bgr, full_cw, full_ch, strip_x0) is not None
+
+    def _extract_timer_patch(
+        self, strip_bgr: np.ndarray, pause_x: int, pause_y: int, s: float
+    ) -> Optional[np.ndarray]:
+        crop = _crop_norm(
+            strip_bgr,
+            pause_x - 80 * s,
+            pause_y + 10 * s,
+            pause_x - 14 * s,
+            pause_y + 40 * s,
+        )
+        if crop.shape[0] < 8 or crop.shape[1] < 16:
+            return None
+        vch = crop.max(axis=2)
+        total = int(vch.size)
+        hist = np.bincount(vch.ravel(), minlength=256)
+        csum = np.cumsum(hist)
+        p15 = float(np.searchsorted(csum, int(total * 0.15)))
+        p99 = float(np.searchsorted(csum, min(total - 1, int(total * 0.99))))
+        span = p99 - p15
+        if span < 32.0 or p15 > 135.0:
+            return None
+        norm = np.clip((vch.astype(np.float32) - p15) / span, 0.0, 1.0)
+        fg_frac = float((norm > 0.45).mean())
+        if not (0.04 <= fg_frac <= 0.58):
+            return None
+        patch_f = cv2.resize(norm, (52, 24), interpolation=cv2.INTER_AREA)
+        return np.clip(np.rint(patch_f * 255.0), 0, 255).astype(np.uint8)
+
+    def _detect_portraits_changed(self, frame_bgr: np.ndarray, s: float) -> bool:
+        if not self.portraits_verified or len(self._pb_small) < 5:
+            return False
+        hp_map = self._detect_hp_segments(frame_bgr, s)
+        if len(hp_map) < 4:
+            return False
+        changed_slots = 0
+        for idx, (sx0, sx1, _) in hp_map.items():
+            if idx not in self._pb_small:
+                continue
+            crop = _crop_norm(frame_bgr, sx0 - 8 * s, 1175 * s, sx1 + 8 * s, 1365 * s)
+            if crop.shape[0] < 40 or crop.shape[1] < 30:
+                continue
+            cur = cv2.resize(crop, (68, 95), interpolation=cv2.INTER_AREA)
+            chsv = cv2.cvtColor(cur[10:78, 6:-6], cv2.COLOR_BGR2HSV)
+            if float(chsv[:, :, 1].mean()) < 25.0:
+                continue
+            tmpl = cur[14:76, 10:58]
+            ref = self._pb_small[idx]
+            ref_inner = ref[14:76, 10:58]
+            if float(tmpl.std(axis=(0, 1)).max()) < 6.0 or float(ref_inner.std(axis=(0, 1)).max()) < 6.0:
+                tm = 1.0 if float(np.abs(tmpl.astype(np.float32) - ref_inner.astype(np.float32)).mean()) < 18.0 else 0.0
+            else:
+                tm = float(cv2.matchTemplate(ref, tmpl, cv2.TM_CCOEFF_NORMED).max())
+            cmask = ((chsv[:, :, 1] > 35) & (chsv[:, :, 2] > 35)).astype(np.uint8) * 255
+            h1 = cv2.calcHist([chsv], [0, 1], cmask, [24, 8], [0, 180, 35, 256])
+            ph = self._pb_hist.get(idx)
+            if float(h1.sum()) > 0 and ph is not None:
+                cv2.normalize(h1, h1)
+                hcorr = float(cv2.compareHist(h1, ph, cv2.HISTCMP_CORREL))
+            else:
+                hcorr = 0.0
+            if (0.65 * tm + 0.35 * hcorr) < 0.42:
+                changed_slots += 1
+        return changed_slots >= 2
 
     def _analyze_right_region(
         self,
@@ -466,17 +702,40 @@ class BurstVision:
         burst_keys: Sequence[str],
         game_auto_burst_on: bool,
         portraits_ready: bool,
+        now: float = 0.0,
+        pause_anchor: Optional[Tuple[int, int]] = None,
+        portraits_changed: bool = False,
     ) -> FrameAnalysis:
         s = full_ch / REF_H
         s2 = s * s
 
-        if not self._check_in_combat_strip(strip_bgr, full_cw, full_ch, strip_x0):
+        if pause_anchor is None:
+            pause_anchor = self._find_pause_anchor_strip(strip_bgr, full_cw, full_ch, strip_x0)
+        if pause_anchor is None:
+            self._was_in_combat = False
+            self._portrait_diff_done = False
             return FrameAnalysis(
                 in_combat=False,
                 stage="NONE",
                 portraits_ready=portraits_ready,
                 portraits_verified=self.portraits_verified,
             )
+
+        if not self._was_in_combat:
+            self._was_in_combat = True
+            self._resume_sample_until = now + 1.5
+            self._portrait_diff_window_until = now + 2.0
+
+        def _maybe_timer_patch(hot_stage: bool = False) -> Optional[np.ndarray]:
+            if hot_stage:
+                return None
+            interval = 0.08 if now <= self._resume_sample_until else 0.35
+            if now > 0.0 and (now - self._last_timer_extract_ts) < interval:
+                return None
+            tp = self._extract_timer_patch(strip_bgr, pause_anchor[0], pause_anchor[1], s)
+            if tp is not None and now > 0.0:
+                self._last_timer_extract_ts = now
+            return tp
 
         # 1. Check Full Burst magenta bar FIRST
         bar_roi = _crop_norm(
@@ -506,21 +765,20 @@ class BurstVision:
                 portraits_ready=portraits_ready,
                 portraits_verified=self.portraits_verified,
                 stage_counts={"B1": 0, "B2": 0, "B3": 0, "FB": fb_cnt},
+                timer_patch=_maybe_timer_patch(hot_stage=False),
+                portraits_changed=portraits_changed,
             )
 
-        # 2. Always scan all 5 burst card keycap rings first (~0.2ms)
-        ring_tmpl, ring_mask = self._get_scaled_keycap(full_ch)
-        th, tw = ring_tmpl.shape[:2]
+        # 2. Always scan all 5 burst card keycap rings first (2x vectorized masked NCC)
         present: List[Tuple[int, float, float]] = []
         kx0 = full_cw - 206 * s - strip_x0
         kx1 = full_cw - 162 * s - strip_x0
         for i in range(5):
             y0 = (617 + 133 * i) * s
             kroi = _crop_norm(strip_bgr, kx0, y0 + 42 * s, kx1, y0 + 88 * s)
-            if kroi.shape[0] < th or kroi.shape[1] < tw:
+            if kroi.size == 0:
                 continue
-            kgray = cv2.cvtColor(kroi, cv2.COLOR_BGR2GRAY)
-            score = float(cv2.matchTemplate(kgray, ring_tmpl, cv2.TM_CCOEFF_NORMED, mask=ring_mask).max())
+            score = self._match_keycap_fast(kroi, full_ch)
             if score >= 0.40:
                 present.append((i, y0, score))
 
@@ -559,6 +817,8 @@ class BurstVision:
                 portraits_ready=portraits_ready,
                 portraits_verified=self.portraits_verified,
                 stage_counts={"B1": hex_g, "B2": hex_y, "B3": hex_r, "FB": fb_cnt},
+                timer_patch=_maybe_timer_patch(hot_stage=(stage != "IDLE")),
+                portraits_changed=portraits_changed,
             )
 
         # 4. White-flash-proof stage classification: combine hex + bar + card bottom-left numeral colors
@@ -652,6 +912,8 @@ class BurstVision:
             portraits_ready=portraits_ready,
             portraits_verified=self.portraits_verified,
             stage_counts={"B1": hex_g, "B2": hex_y, "B3": hex_r, "FB": fb_cnt},
+            timer_patch=_maybe_timer_patch(hot_stage=True),
+            portraits_changed=portraits_changed,
         )
 
     def analyze(
@@ -668,8 +930,11 @@ class BurstVision:
         strip_x0, _, _, strip_h = self.get_right_strip_bounds(cw, ch)
         strip_bgr = frame_bgr[:strip_h, strip_x0:]
 
-        if not self._check_in_combat_strip(strip_bgr, cw, ch, strip_x0):
+        pause_anchor = self._find_pause_anchor_strip(strip_bgr, cw, ch, strip_x0)
+        if pause_anchor is None:
+            self._was_in_combat = False
             self._combat_enter_ts = None
+            self._portrait_diff_done = False
             return FrameAnalysis(
                 in_combat=False,
                 stage="NONE",
@@ -677,18 +942,14 @@ class BurstVision:
                 portraits_verified=self.portraits_verified,
             )
 
+        was_in_combat = self._was_in_combat
+        if not was_in_combat:
+            self._portrait_diff_window_until = now + 2.0
         if self._combat_enter_ts is None:
             self._combat_enter_ts = now
 
-        auto_roi = _crop_norm(frame_bgr, 95 * s, 18 * s, 235 * s, 76 * s)
-        game_auto_burst_on = False
-        if auto_roi.size > 0:
-            ahsv = cv2.cvtColor(auto_roi, cv2.COLOR_BGR2HSV)
-            auto_orange = int(
-                ((ahsv[:, :, 0] >= 8) & (ahsv[:, :, 0] <= 26) & (ahsv[:, :, 1] > 140) & (ahsv[:, :, 2] > 140)).sum()
-            )
-            game_auto_burst_on = auto_orange >= int(round(150 * s * s))
-        self.last_game_auto_burst_on = game_auto_burst_on
+        ax, ay, aw, ah = self.get_auto_burst_roi_bounds(cw, ch)
+        game_auto_burst_on = self.update_auto_burst_from_roi(frame_bgr[ay : ay + ah, ax : ax + aw], ch)
 
         if len(self.slot_portraits) < 5:
             self.update_portraits(frame_bgr, stage="IDLE", now=now, allow_update=allow_portrait_update)
@@ -702,8 +963,23 @@ class BurstVision:
             burst_keys=keys,
             game_auto_burst_on=game_auto_burst_on,
             portraits_ready=len(self.slot_portraits) >= 5,
+            now=now,
+            pause_anchor=pause_anchor,
+            portraits_changed=False,
         )
-        if an.stage in ("IDLE", "FULL_BURST", "B1"):
+        if (
+            an.stage == "IDLE"
+            and not self._portrait_diff_done
+            and allow_portrait_update
+            and self.portraits_verified
+            and len(self._pb_small) >= 5
+            and (not was_in_combat or now <= self._portrait_diff_window_until)
+        ):
+            self._portrait_diff_done = True
+            self._last_portrait_diff_ts = now
+            an.portraits_changed = self._detect_portraits_changed(frame_bgr, s)
+
+        if an.stage in ("IDLE", "FULL_BURST", "B1") and not an.portraits_changed and not self.portraits_verified:
             self.update_portraits(frame_bgr, stage=an.stage, now=now, allow_update=allow_portrait_update)
             an.portraits_ready = len(self.slot_portraits) >= 5
             an.portraits_verified = self.portraits_verified
@@ -717,6 +993,7 @@ class BurstVision:
         strip_x0: int,
         preset_slots: Dict[str, dict],
         burst_keys: Optional[Sequence[str]] = None,
+        now: float = 0.0,
     ) -> FrameAnalysis:
         keys = list(burst_keys) if burst_keys else DEFAULT_BURST_KEYS
         return self._analyze_right_region(
@@ -728,4 +1005,5 @@ class BurstVision:
             burst_keys=keys,
             game_auto_burst_on=self.last_game_auto_burst_on,
             portraits_ready=len(self.slot_portraits) >= 5,
+            now=now,
         )

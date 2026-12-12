@@ -77,11 +77,11 @@ def main() -> int:
                 pass
 
     parser = argparse.ArgumentParser(description="Build portable Windows release package")
-    parser.add_argument("--version", default="v1.0.2", help="Release version tag (e.g. v1.0.2)")
+    parser.add_argument("--version", default="v1.0.3", help="Release version tag (e.g. v1.0.3)")
     parser.add_argument("--skip-check", action="store_true", help="Skip running built exe --check")
     args = parser.parse_args()
 
-    version = str(args.version).strip() or "v1.0.2"
+    version = str(args.version).strip() or "v1.0.3"
     repo_root = Path(__file__).resolve().parent.parent
     dist_dir = repo_root / "dist"
     build_dir = repo_root / "build"
@@ -181,9 +181,9 @@ def main() -> int:
     notes = (
         f"## NIKKE PC 爆裂轴助手 {version}（免安装绿色版）\n\n"
         f"### 本版更新内容\n"
-        f"- 修复网页配置页 700ms 轮询导致 1~5 号位 `B1/B2/B3` 勾选、改名与循环轴点击保存后弹回原样的严重 Bug，解决调整站位后实战认错爆裂位问题；\n"
-        f"- 爆裂循环轴编排新增单阶段「清空」与「清空全部」一键按钮；\n"
-        f"- 包含全部 `v1.0.1` 能力：支持 16:9 横屏全屏/无边框/窗口化（含窗口化 2K）、高速 `DXGI` 裁剪、自动清理旧实例、关游戏 5 秒自动退出及 GitHub Releases 更新弹窗。\n\n"
+        f"- 修复按 `ESC` 暂停、短切屏或过场动画被误判重开归零导致乱轴的问题：基于右上角战斗倒计时 `MM:SS` 视觉指纹、活跃爆裂阶段短路与底部阵容变更检测，暂停再久（如 300s）续战均保留轮次，仅在检测到真正重开或换队新战斗时自动归零至第 1 轮；\n"
+        f"- 大幅优化性能与 CPU 占用：锁定单线程 OpenCV 并改非战斗/暂停态走 50Hz 窄条低功耗巡检（消除动态壁纸下全屏 DXGI 空转占满 CPU），键帽匹配升级 2× 向量化掩码 NCC、局内全程窄条热路径，2K 下 `B1` 识别提速约 44%（`~2.5ms/帧`）；\n"
+        f"- 悬浮窗与配置面板（`v11`）新增「暂停」保留状态提示，并保留全部 `v1.0.2` 能力。\n\n"
         f"### 小白快速使用（无需安装 Python）\n"
         f"1. 下载下方附件中的 `{zip_path.name}` 并**完整解压**到单独文件夹；\n"
         f"2. 双击运行 `NIKKE-Burst-Assist.exe`，在管理员权限（UAC）弹窗点击「是」；\n"

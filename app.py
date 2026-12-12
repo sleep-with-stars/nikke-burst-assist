@@ -57,7 +57,7 @@ from updater import (
     parse_version,
     summarize_release_notes,
 )
-from vision import BurstCard, BurstVision, FrameAnalysis
+from vision import BurstCard, BurstVision, FrameAnalysis, compare_timer_patches, timer_patch_zero_flags
 from web_panel import WebPanelServer, render_panel_html, save_config_atomic
 
 try:
@@ -176,6 +176,7 @@ def _close_existing_instances(web_port: int) -> List[int]:
 
 def run_check(app_dir: Path, bundle_dir: Optional[Path] = None) -> int:
     b_dir = bundle_dir if bundle_dir is not None else app_dir
+    cv2.setNumThreads(1)
     set_dpi_aware()
     ptr_bits = ctypes.sizeof(ctypes.c_void_p) * 8
     input_size = ctypes.sizeof(INPUT)
@@ -352,6 +353,78 @@ def run_check(app_dir: Path, bundle_dir: Optional[Path] = None) -> int:
     tv.analyze(combat_dark, cfg["presets"][0]["slots"], now=5.0, allow_portrait_update=False)
     assert abs(float(tv.slot_portraits[2].mean()) - prev_slot2_mean) < 1e-3
 
+    # Timer extraction, self-zero detection, and squad-change vision tests
+    from PIL import Image, ImageDraw, ImageFont
+
+    def _synth_timer_frame(cw: int, ch: int, time_str: str, fg_bgr=(220, 220, 220), dim_scale: float = 1.0):
+        s_f = ch / 1440.0
+        fr = np.full((ch, cw, 3), 90, dtype=np.uint8)
+        px0 = int(round(cw - 60 * s_f))
+        py0 = int(round(23 * s_f))
+        fr[py0:py0 + int(round(48 * s_f)), px0:px0 + int(round(50 * s_f))] = (10, 10, 10)
+        fr[py0 + int(round(10 * s_f)):py0 + int(round(38 * s_f)), px0 + int(round(16 * s_f)):px0 + int(round(21 * s_f))] = (180, 180, 180)
+        fr[py0 + int(round(10 * s_f)):py0 + int(round(38 * s_f)), px0 + int(round(28 * s_f)):px0 + int(round(33 * s_f))] = (180, 180, 180)
+        bg_box_x0 = int(round(cw - 144 * s_f))
+        bg_box_x1 = int(round(cw - 72 * s_f))
+        bg_box_y0 = int(round(30 * s_f))
+        bg_box_y1 = int(round(65 * s_f))
+        fr[bg_box_y0:bg_box_y1, bg_box_x0:bg_box_x1] = (42, 42, 42)
+        im_pil = Image.new("RGB", (int(round(76 * s_f)), int(round(34 * s_f))), (42, 42, 42))
+        dr = ImageDraw.Draw(im_pil)
+        try:
+            fnt = ImageFont.truetype("C:/Windows/Fonts/arialbd.ttf", max(11, int(round(21 * s_f))))
+        except Exception:
+            fnt = ImageFont.load_default()
+        fg_rgb = (fg_bgr[2], fg_bgr[1], fg_bgr[0])
+        dr.text((int(round(4 * s_f)), int(round(5 * s_f))), time_str, fill=fg_rgb, font=fnt)
+        txt_arr = cv2.cvtColor(np.array(im_pil, dtype=np.uint8), cv2.COLOR_RGB2BGR)
+        tx_dst0 = int(round(cw - 141 * s_f))
+        ty_dst0 = int(round(31 * s_f))
+        th_d, tw_d = txt_arr.shape[:2]
+        fr[ty_dst0:ty_dst0 + th_d, tx_dst0:tx_dst0 + tw_d] = txt_arr
+        if dim_scale != 1.0:
+            fr = np.clip(fr.astype(np.float32) * dim_scale, 0, 255).astype(np.uint8)
+        sx0_f, _, _, sh_f = tv.get_right_strip_bounds(cw, ch)
+        return fr[:sh_f, sx0_f:], sx0_f
+
+    tv_tmr = BurstVision(keycap_path)
+    st_1440_a, sx_1440 = _synth_timer_frame(2560, 1440, "01:24")
+    st_1440_a_dim, _ = _synth_timer_frame(2560, 1440, "01:24", dim_scale=0.55)
+    st_1440_red, _ = _synth_timer_frame(2560, 1440, "01:23", fg_bgr=(45, 50, 235))
+    st_1440_b, _ = _synth_timer_frame(2560, 1440, "03:00")
+    st_1080_a, sx_1080 = _synth_timer_frame(1920, 1080, "01:24")
+    p1440_a = tv_tmr.analyze_right_strip(st_1440_a, 2560, 1440, sx_1440, cfg["presets"][0]["slots"], now=1.0).timer_patch
+    p1440_dim = tv_tmr.analyze_right_strip(st_1440_a_dim, 2560, 1440, sx_1440, cfg["presets"][0]["slots"], now=2.0).timer_patch
+    p1440_red = tv_tmr.analyze_right_strip(st_1440_red, 2560, 1440, sx_1440, cfg["presets"][0]["slots"], now=3.0).timer_patch
+    p1440_b = tv_tmr.analyze_right_strip(st_1440_b, 2560, 1440, sx_1440, cfg["presets"][0]["slots"], now=4.0).timer_patch
+    p1080_a = tv_tmr.analyze_right_strip(st_1080_a, 1920, 1080, sx_1080, cfg["presets"][0]["slots"], now=5.0).timer_patch
+    assert p1440_a is not None and p1440_a.shape == (24, 52)
+    assert p1440_dim is not None and p1440_red is not None and p1440_b is not None and p1080_a is not None
+    assert compare_timer_patches(p1440_a, p1440_dim)["full"] >= 0.90
+    assert compare_timer_patches(p1440_a, p1440_red)["prefix3"] >= 0.90
+    assert compare_timer_patches(p1440_a, p1440_b)["m2"] < 0.70
+    assert compare_timer_patches(p1440_a, p1080_a)["full"] >= 0.85
+    assert timer_patch_zero_flags(p1440_b) == (True, True)
+    assert timer_patch_zero_flags(p1440_a) == (False, False)
+
+    # Squad portrait change detection: same squad=False, 1 dead gray=False, 2 swapped=True
+    assert tv._detect_portraits_changed(combat_hp, s_720) is False
+    combat_1dead = combat_hp.copy()
+    o0_d, o1_d = DEFAULT_BOT_X_OFFSETS[2]
+    combat_1dead[int(round(1180 * s_720)):int(round(1360 * s_720)), int(round(640 + (o0_d + 10) * s_720)):int(round(640 + (o1_d - 10) * s_720))] = (95, 95, 95)
+    assert tv._detect_portraits_changed(combat_1dead, s_720) is False
+    combat_swap = combat_hp.copy()
+    for idx_sw, new_col in ((1, (20, 40, 230)), (3, (235, 220, 30)), (5, (230, 30, 220))):
+        o0_s, o1_s = DEFAULT_BOT_X_OFFSETS[idx_sw - 1]
+        bx0_s = int(round(640 + (o0_s + 10) * s_720))
+        bx1_s = int(round(640 + (o1_s - 10) * s_720))
+        fy0_s = int(round(1180 * s_720))
+        fy1_s = int(round(1360 * s_720))
+        # Draw a diagonal split pattern so both histogram and template correlation drop cleanly
+        combat_swap[fy0_s:fy1_s, bx0_s:bx1_s] = new_col
+        combat_swap[fy0_s:(fy0_s + fy1_s) // 2, bx0_s:bx1_s] = (20, 20, 220) if idx_sw != 1 else (220, 220, 30)
+    assert tv._detect_portraits_changed(combat_swap, s_720) is True
+
     # Synthetic BurstRotationEngine self-tests (zero screenshots required)
     test_cfg = copy.deepcopy(cfg)
     test_cfg["mode"] = "auto"
@@ -423,6 +496,140 @@ def run_check(app_dir: Path, bundle_dir: Optional[Path] = None) -> int:
     eng_thumb.select_preset("crown_mast_std")
     assert eng_thumb.get_snapshot()["thumbnails"] == {}
 
+    # ESC pause / resume vs restart / new-battle self-tests using synthetic timer patches
+    def _synth_patch(time_str: str):
+        im_p = Image.new("L", (52, 24), 0)
+        dr_p = ImageDraw.Draw(im_p)
+        try:
+            fnt_p = ImageFont.truetype("C:/Windows/Fonts/arialbd.ttf", 17)
+        except Exception:
+            fnt_p = ImageFont.load_default()
+        dr_p.text((4, 3), time_str, fill=240, font=fnt_p)
+        return np.array(im_p, dtype=np.uint8)
+
+    p_0300 = _synth_patch("03:00")
+    p_0225 = _synth_patch("02:25")
+    p_0220 = _synth_patch("02:20")
+    p_0200 = _synth_patch("02:00")
+    p_0159 = _synth_patch("01:59")
+    p_0145 = _synth_patch("01:45")
+    p_0130 = _synth_patch("01:30")
+    p_0124 = _synth_patch("01:24")
+    p_0123 = _synth_patch("01:23")
+    p_0120 = _synth_patch("01:20")
+    p_0119 = _synth_patch("01:19")
+    an_none = FrameAnalysis(in_combat=False, stage="NONE", portraits_ready=True)
+
+    def _run_idle(eng_x, patch, t_start, frames=3):
+        for k in range(frames):
+            eng_x.step(FrameAnalysis(in_combat=True, stage="IDLE", timer_patch=patch, portraits_ready=True), now=t_start + k * 0.1)
+
+    # 1 & 2. ESC pause 5s / 300s (01:24 -> 01:24 and cross-second 01:24 -> 01:23): preserve round & FB latch & portraits
+    eng_p = BurstRotationEngine(test_cfg)
+    _run_idle(eng_p, p_0300, 1.0, frames=3)
+    eng_p.step(FrameAnalysis(in_combat=True, stage="FULL_BURST", fb_ratio=0.9, timer_patch=p_0124, portraits_ready=True), now=6.0)
+    eng_p.step(FrameAnalysis(in_combat=True, stage="FULL_BURST", fb_ratio=0.8, timer_patch=p_0124, portraits_ready=True), now=6.2)
+    assert eng_p.round_num == 2 and eng_p.in_full_burst_latched is True
+    eng_p.step(an_none, now=7.0)
+    eng_p.step(an_none, now=307.0)  # paused for 300s
+    assert eng_p.get_snapshot()["paused_preserve"] is True
+    assert eng_p.round_num == 2 and eng_p.in_full_burst_latched is True and eng_p.consume_portrait_reset() is False
+    _run_idle(eng_p, p_0123, 307.5, frames=3)
+    assert eng_p.round_num == 2 and eng_p.in_full_burst_latched is True
+
+    # 3 & 4. 10-second boundary (01:20 -> 01:19) and minute boundary (02:00 -> 01:59) after 60s pause: preserve
+    eng_bnd = BurstRotationEngine(test_cfg)
+    _run_idle(eng_bnd, p_0300, 1.0, frames=3)
+    eng_bnd.round_num = 3
+    _run_idle(eng_bnd, p_0120, 6.0, frames=2)
+    eng_bnd.step(an_none, now=7.0)
+    eng_bnd.step(an_none, now=67.0)
+    _run_idle(eng_bnd, p_0119, 67.5, frames=3)
+    assert eng_bnd.round_num == 3
+    _run_idle(eng_bnd, p_0200, 70.0, frames=2)
+    eng_bnd.step(an_none, now=71.0)
+    eng_bnd.step(an_none, now=131.0)
+    _run_idle(eng_bnd, p_0159, 131.5, frames=3)
+    assert eng_bnd.round_num == 3
+
+    # 5. Pause during active B2 stage -> immediate frame-0 fire on resume without waiting 2-frame timer confirm
+    eng_act = BurstRotationEngine(test_cfg)
+    _run_idle(eng_act, p_0300, 1.0, frames=2)
+    eng_act.round_num = 3
+    _run_idle(eng_act, p_0124, 6.0, frames=2)
+    eng_act.step(an_none, now=7.0)
+    eng_act.step(an_none, now=15.0)
+    cmd_im = eng_act.step(an_b2, now=15.2)
+    assert cmd_im is not None and cmd_im["slot"] == 5 and eng_act.round_num == 3
+
+    # 6 & 7. Unpaused <=10s cutscene (02:25 -> 02:20) and <0.8s glitch: preserve
+    eng_cut = BurstRotationEngine(test_cfg)
+    _run_idle(eng_cut, p_0300, 1.0, frames=2)
+    eng_cut.round_num = 4
+    _run_idle(eng_cut, p_0225, 6.0, frames=2)
+    eng_cut.step(an_none, now=7.0)
+    eng_cut.step(an_none, now=12.0)
+    _run_idle(eng_cut, p_0220, 12.2, frames=3)
+    assert eng_cut.round_num == 4
+    eng_cut.step(an_none, now=13.0)
+    _run_idle(eng_cut, p_0130, 13.5, frames=2)  # <0.8s brief glitch -> preserve
+    assert eng_cut.round_num == 4
+
+    # 8. ESC pause -> Retry same stage (01:24 -> 03:00 after 3s): reset to Round 1 & invalidate portraits
+    eng_rst = BurstRotationEngine(test_cfg)
+    _run_idle(eng_rst, p_0300, 1.0, frames=2)
+    eng_rst.round_num = 3
+    eng_rst.in_full_burst_latched = True
+    _run_idle(eng_rst, p_0124, 6.0, frames=2)
+    eng_rst.step(an_none, now=7.0)
+    eng_rst.step(an_none, now=10.0)
+    _run_idle(eng_rst, p_0300, 10.2, frames=3)
+    assert eng_rst.round_num == 1 and eng_rst.in_full_burst_latched is False and eng_rst.consume_portrait_reset() is True
+
+    # 9. Mid-fight launch (never saw 03:00) -> Retry to 03:00: reset to Round 1
+    eng_mid = BurstRotationEngine(test_cfg)
+    _run_idle(eng_mid, p_0120, 1.0, frames=2)
+    eng_mid.round_num = 3
+    _run_idle(eng_mid, p_0120, 5.0, frames=2)
+    eng_mid.step(an_none, now=6.0)
+    eng_mid.step(an_none, now=10.0)
+    _run_idle(eng_mid, p_0300, 10.2, frames=3)
+    assert eng_mid.round_num == 1
+
+    # 10. Mode switch 03:00 -> 01:30 & same-minute long exit (01:45 -> 20s out -> 01:30): reset to Round 1
+    eng_sw = BurstRotationEngine(test_cfg)
+    _run_idle(eng_sw, p_0300, 1.0, frames=2)
+    eng_sw.round_num = 3
+    _run_idle(eng_sw, p_0220, 6.0, frames=2)
+    eng_sw.step(an_none, now=7.0)
+    eng_sw.step(an_none, now=15.0)
+    _run_idle(eng_sw, p_0130, 15.2, frames=3)
+    assert eng_sw.round_num == 1
+    eng_sw.round_num = 2
+    _run_idle(eng_sw, p_0145, 20.0, frames=2)
+    eng_sw.step(an_none, now=21.0)
+    eng_sw.step(an_none, now=41.0)
+    _run_idle(eng_sw, p_0130, 41.2, frames=3)
+    assert eng_sw.round_num == 1
+
+    # 11. Squad swap (portraits_changed=True): immediate reset to Round 1
+    eng_sq = BurstRotationEngine(test_cfg)
+    _run_idle(eng_sq, p_0124, 1.0, frames=2)
+    eng_sq.round_num = 3
+    _run_idle(eng_sq, p_0124, 5.0, frames=2)
+    eng_sq.step(an_none, now=6.0)
+    eng_sq.step(an_none, now=10.0)
+    eng_sq.step(FrameAnalysis(in_combat=True, stage="IDLE", portraits_changed=True, portraits_ready=True), now=10.2)
+    assert eng_sq.round_num == 1
+
+    # 12. Fallback when no timer_patch was ever captured: auto_reset_combat_s resets as before
+    eng_fb = BurstRotationEngine(test_cfg)
+    eng_fb.step(FrameAnalysis(in_combat=True, stage="IDLE", portraits_ready=True), now=1.0)
+    eng_fb.round_num = 3
+    eng_fb.step(an_none, now=2.0)
+    eng_fb.step(an_none, now=5.0)
+    assert eng_fb.round_num == 1
+
     # WebPanelServer smoke test on ephemeral port 0
     shutdown_called = threading.Event()
     srv = WebPanelServer(eng, cfg_path, port=0, reset_portraits_cb=None, shutdown_cb=shutdown_called.set)
@@ -473,6 +680,7 @@ def run_check(app_dir: Path, bundle_dir: Optional[Path] = None) -> int:
 
 def run_live(app_dir: Path, bundle_dir: Optional[Path] = None, open_ui: bool = False) -> int:
     b_dir = bundle_dir if bundle_dir is not None else app_dir
+    cv2.setNumThreads(1)
     set_dpi_aware()
     try:
         ctypes.windll.winmm.timeBeginPeriod(1)
@@ -595,6 +803,7 @@ def run_live(app_dir: Path, bundle_dir: Optional[Path] = None, open_ui: bool = F
     last_topmost_ts = 0.0
     last_thumb_ts = 0.0
     last_full_frame_ts = -10.0
+    last_auto_roi_ts = -10.0
     last_dxgi_frame_ts = time.perf_counter()
     last_portrait_rev = -1
     prev_win_hwnd = win_info.get("hwnd")
@@ -602,6 +811,8 @@ def run_live(app_dir: Path, bundle_dir: Optional[Path] = None, open_ui: bool = F
     tracked_game_pid: Optional[int] = int(win_info["pid"]) if (win_info.get("found") and win_info.get("pid")) else None
     game_closed_since: Optional[float] = None
     portrait_occluded = False
+    need_resume_full_check = False
+    was_in_combat_loop = False
     last_backend = capturer.backend
     last_vis_ms = 0.0
     last_ov_sig = None
@@ -775,6 +986,7 @@ def run_live(app_dir: Path, bundle_dir: Optional[Path] = None, open_ui: bool = F
                     vision.reset_portraits()
                     engine.update_thumbnails({})
                     last_full_frame_ts = -10.0
+                    need_resume_full_check = True
                 if vision.portrait_revision != last_portrait_rev or (now - last_thumb_ts) >= 1.5:
                     last_portrait_rev = vision.portrait_revision
                     last_thumb_ts = now
@@ -789,6 +1001,7 @@ def run_live(app_dir: Path, bundle_dir: Optional[Path] = None, open_ui: bool = F
                         snap["round_num"],
                         snap["stage"],
                         snap["in_combat"],
+                        snap.get("paused_preserve", False),
                         snap["game_auto_burst_on"],
                         int(snap.get("fb_ratio", 0.0) * 20),
                         tuple((c["key"], c["matched_slot"], c["on_cd"]) for c in snap.get("live_cards", [])),
@@ -809,63 +1022,110 @@ def run_live(app_dir: Path, bundle_dir: Optional[Path] = None, open_ui: bool = F
                 time.sleep(0.05)
                 continue
 
-            full_refresh_s = 1.5
-            use_strip = bool(
-                engine.stage in ("B1", "B2", "B3")
-                or (
-                    vision.slot_portraits
-                    and len(vision.slot_portraits) >= 5
-                    and engine.stage != "NONE"
-                    and (now - last_full_frame_ts) < full_refresh_s
-                )
-            )
-
-            t_vis0 = time.perf_counter()
-            if use_strip:
+            if not was_in_combat_loop:
+                t_vis0 = time.perf_counter()
                 frame, backend = capturer.grab_client(rx + strip_x0, ry + strip_y0, strip_w, strip_h)
-                last_backend = backend
-                if frame is not None:
-                    last_dxgi_frame_ts = now
-                    last_strip = frame.copy()
-                    analysis = vision.analyze_right_strip(frame, rw, rh, strip_x0, active_slots, burst_keys)
-                    vis_ms = (time.perf_counter() - t_vis0) * 1000.0
-                    last_vis_ms = vis_ms
-                else:
-                    analysis = engine.last_analysis
-                    vis_ms = 0.0
-            else:
-                frame, backend = capturer.grab_client(rx, ry, rw, rh)
                 if frame is None and backend == "DXGI" and (now - last_dxgi_frame_ts) >= 0.5:
-                    bb = capturer.grab_bitblt(rx, ry, rw, rh)
+                    bb = capturer.grab_bitblt(rx + strip_x0, ry + strip_y0, strip_w, strip_h)
                     if bb is not None:
                         frame = bb.copy()
                         backend = "BitBlt"
                 last_backend = backend
                 if frame is not None:
                     last_dxgi_frame_ts = now
-                    last_full_frame_ts = now
-                    last_strip = frame[:strip_h, strip_x0:].copy()
-                    portrait_occluded = _compute_portrait_occluded(win_info)
-                    analysis = vision.analyze(
-                        frame,
-                        active_slots,
-                        burst_keys,
-                        now=now,
-                        allow_portrait_update=not portrait_occluded,
-                    )
+                    last_strip = frame
+                    analysis = vision.analyze_right_strip(frame, rw, rh, strip_x0, active_slots, burst_keys, now=now)
                     vis_ms = (time.perf_counter() - t_vis0) * 1000.0
                     last_vis_ms = vis_ms
-                    engine.update_window_status(
-                        win_info["found"],
-                        win_info.get("title"),
-                        win_info["client_rect"],
-                        portrait_occluded,
-                        backend=last_backend,
-                        vis_ms=last_vis_ms,
-                    )
+                    if analysis.in_combat:
+                        was_in_combat_loop = True
+                        if (
+                            analysis.stage == "IDLE"
+                            or not vision.portraits_verified
+                            or len(vision.slot_portraits) < 5
+                        ):
+                            need_resume_full_check = True
                 else:
-                    analysis = engine.last_analysis if engine.last_analysis.in_combat else None
+                    analysis = None
                     vis_ms = 0.0
+                use_strip = True
+            else:
+                need_full_frame = (
+                    engine.stage not in ("B1", "B2", "B3")
+                    and (
+                        need_resume_full_check
+                        or (
+                            (len(vision.slot_portraits) < 5 or not vision.portraits_verified)
+                            and (now - last_full_frame_ts) >= 1.0
+                        )
+                    )
+                )
+                use_strip = not need_full_frame
+
+                t_vis0 = time.perf_counter()
+                if use_strip:
+                    frame, backend = capturer.grab_client(rx + strip_x0, ry + strip_y0, strip_w, strip_h)
+                    last_backend = backend
+                    if frame is not None:
+                        last_dxgi_frame_ts = now
+                        last_strip = frame
+                        analysis = vision.analyze_right_strip(frame, rw, rh, strip_x0, active_slots, burst_keys, now=now)
+                        if (
+                            analysis.in_combat
+                            and analysis.stage in ("IDLE", "FULL_BURST")
+                            and vision.portraits_verified
+                            and len(vision.slot_portraits) >= 5
+                            and (now - last_auto_roi_ts) >= 2.0
+                        ):
+                            ax, ay, aw, ah = vision.get_auto_burst_roi_bounds(rw, rh)
+                            aframe, _ = capturer.grab_client(rx + ax, ry + ay, aw, ah)
+                            if aframe is not None:
+                                vision.update_auto_burst_from_roi(aframe, rh)
+                                analysis.game_auto_burst_on = vision.last_game_auto_burst_on
+                            last_auto_roi_ts = now
+                        vis_ms = (time.perf_counter() - t_vis0) * 1000.0
+                        last_vis_ms = vis_ms
+                    else:
+                        analysis = engine.last_analysis
+                        vis_ms = 0.0
+                else:
+                    frame, backend = capturer.grab_client(rx, ry, rw, rh)
+                    if frame is None and backend == "DXGI" and (now - last_dxgi_frame_ts) >= 0.5:
+                        bb = capturer.grab_bitblt(rx, ry, rw, rh)
+                        if bb is not None:
+                            frame = bb.copy()
+                            backend = "BitBlt"
+                    last_backend = backend
+                    if frame is not None:
+                        last_dxgi_frame_ts = now
+                        last_full_frame_ts = now
+                        need_resume_full_check = False
+                        last_auto_roi_ts = now
+                        last_strip = frame[:strip_h, strip_x0:]
+                        analysis = vision.analyze(
+                            frame,
+                            active_slots,
+                            burst_keys,
+                            now=now,
+                            allow_portrait_update=not portrait_occluded,
+                        )
+                        vis_ms = (time.perf_counter() - t_vis0) * 1000.0
+                        last_vis_ms = vis_ms
+                        engine.update_window_status(
+                            win_info["found"],
+                            win_info.get("title"),
+                            win_info["client_rect"],
+                            portrait_occluded,
+                            backend=last_backend,
+                            vis_ms=last_vis_ms,
+                        )
+                    else:
+                        analysis = engine.last_analysis if engine.last_analysis.in_combat else None
+                        vis_ms = 0.0
+
+                if analysis is not None and not analysis.in_combat:
+                    was_in_combat_loop = False
+                    need_resume_full_check = False
 
             if analysis is not None:
                 cmd = engine.step(analysis, now=now)
@@ -886,7 +1146,8 @@ def run_live(app_dir: Path, bundle_dir: Optional[Path] = None, open_ui: bool = F
                     blackbox.append(
                         f"t={now:.3f} st={analysis.stage} cnt={analysis.stage_counts} "
                         f"fired={engine.stage_fired_count} reason={engine.last_block_reason} fg={int(fg_ok)} "
-                        f"gap={int(analysis.has_slide_gap)} cards=[{', '.join(cards_dbg)}]"
+                        f"gap={int(analysis.has_slide_gap)} tmr={int(analysis.timer_patch is not None)} "
+                        f"pend={int(engine._awaiting_resume_check)} cards=[{', '.join(cards_dbg)}]"
                     )
 
                 if (
@@ -904,6 +1165,7 @@ def run_live(app_dir: Path, bundle_dir: Optional[Path] = None, open_ui: bool = F
                     vision.reset_portraits()
                     engine.update_thumbnails({})
                     last_full_frame_ts = -10.0
+                    need_resume_full_check = True
 
             if vision.portrait_revision != last_portrait_rev or (now - last_thumb_ts) >= 1.5:
                 last_portrait_rev = vision.portrait_revision
@@ -921,6 +1183,7 @@ def run_live(app_dir: Path, bundle_dir: Optional[Path] = None, open_ui: bool = F
                     snap["round_num"],
                     snap["stage"],
                     snap["in_combat"],
+                    snap.get("paused_preserve", False),
                     snap["game_auto_burst_on"],
                     int(snap.get("fb_ratio", 0.0) * 20),
                     tuple((c["key"], c["matched_slot"], c["on_cd"]) for c in snap.get("live_cards", [])),
@@ -940,7 +1203,9 @@ def run_live(app_dir: Path, bundle_dir: Optional[Path] = None, open_ui: bool = F
                 last_topmost_ts = now
                 overlay.keep_topmost()
 
-            if frame is None:
+            if not was_in_combat_loop:
+                time.sleep(0.020)
+            elif frame is None:
                 time.sleep(0.001 if backend == "DXGI" else 0.008)
 
     except KeyboardInterrupt:
