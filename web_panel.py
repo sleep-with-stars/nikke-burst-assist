@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Optional, Tuple
 
 
-PANEL_VERSION = "2026-12-12-v4"
+PANEL_VERSION = "2026-12-12-v5"
 
 PANEL_HTML = r"""<!doctype html>
 <html lang="zh-CN">
@@ -125,6 +125,9 @@ PANEL_HTML = r"""<!doctype html>
   .footer a { color: var(--accent); text-decoration: none; }
   .footer a:hover { text-decoration: underline; }
   .copy-btn { padding: 2px 7px; font-size: 11px; margin-left: 4px; }
+  .disclaimer {
+    font-size: 11px; color: var(--muted); opacity: 0.82; padding: 0 6px; line-height: 1.5;
+  }
 </style>
 </head>
 <body>
@@ -249,11 +252,12 @@ PANEL_HTML = r"""<!doctype html>
     </div>
     <span>遇到识别异常或卡轴时，游戏内按 F9 生成诊断包并附带反馈</span>
   </div>
+  <div class="disclaimer">免责声明：本工具不读内存、不注入进程；默认「纯提醒」无输入操作，「自动释放」涉及系统模拟按键，请自行评估游戏规则与冲榜风险，一切后果由使用者自负。</div>
 </div>
 <div id="toast" class="toast">已保存并生效</div>
 
 <script>
-const CLIENT_PANEL_VERSION = "2026-12-12-v4";
+const CLIENT_PANEL_VERSION = "2026-12-12-v5";
 let state = null;
 let draftCfg = null;
 let dirty = false;

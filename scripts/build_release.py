@@ -53,6 +53,10 @@ NIKKE PC 爆裂轴助手 (免安装绿色版)
 - 邮箱  : 2661540317@qq.com
 - GitHub: https://github.com/sleep-with-stars/nikke-burst-assist/issues
 （反馈识别异常或卡轴时，请在游戏内按 F9 并把生成的 debug_stall.log 和 debug_stall_strip.png 一并发来）
+
+【免责声明】
+- 本工具免费开源，不读内存、不注入进程、不改游戏文件；默认「纯提醒」无按键输入，「自动释放」通过系统模拟按键实现。
+- 请自行评估所在区服规则与冲榜风险（尤其个突/盟战结算期）；因使用本工具产生的一切后果由使用者自行承担，作者不承担任何责任，严禁倒卖。
 """
 
 
@@ -177,7 +181,9 @@ def main() -> int:
         f"### 校验与反馈\n"
         f"- **SHA256**：`{sha_line}`\n"
         f"- **建议 / Bug 反馈**：QQ `2661540317` · 邮箱 `2661540317@qq.com` · "
-        f"[GitHub Issues](https://github.com/sleep-with-stars/nikke-burst-assist/issues)\n"
+        f"[GitHub Issues](https://github.com/sleep-with-stars/nikke-burst-assist/issues)\n\n"
+        f"### 免责声明\n"
+        f"本工具免费开源，不读内存、不注入进程；默认「纯提醒」无输入操作，「自动释放」属外部模拟按键，使用前请自行评估区服规则与冲榜风险，相关后果由使用者自行承担。\n"
     )
     build_dir.mkdir(parents=True, exist_ok=True)
     (build_dir / "release_notes.md").write_text(notes, encoding="utf-8")
