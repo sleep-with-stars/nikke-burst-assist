@@ -46,6 +46,15 @@ class BurstRotationEngine:
         self.event_log: Deque[Dict[str, Any]] = deque(maxlen=25)
         self._portrait_reset_pending: bool = False
         self._thumbnails: Dict[str, str] = {}
+        self._window_status: Dict[str, Any] = {
+            "found": False,
+            "title": None,
+            "rect": None,
+            "occluded": False,
+            "backend": "",
+            "vis_ms": 0.0,
+        }
+        self._update_info: Dict[str, Any] = {}
 
     def _log(self, kind: str, text: str):
         self.last_action_text = text
@@ -104,9 +113,15 @@ class BurstRotationEngine:
         slot_info = preset.get("slots", {}).get(str(slot_num), {})
         return str(slot_info.get("name") or f"{slot_num}号位")
 
+    def _invalidate_portraits_locked(self):
+        self._portrait_reset_pending = True
+        self._thumbnails.clear()
+        self.last_analysis.portraits_ready = False
+        self.last_analysis.portraits_verified = False
+
     def request_portrait_reset(self):
         with self._lock:
-            self._portrait_reset_pending = True
+            self._invalidate_portraits_locked()
 
     def consume_portrait_reset(self) -> bool:
         with self._lock:
@@ -117,6 +132,36 @@ class BurstRotationEngine:
     def update_thumbnails(self, thumbs: Dict[str, str]):
         with self._lock:
             self._thumbnails = dict(thumbs)
+
+    def update_window_status(
+        self,
+        found: bool,
+        title: Optional[str],
+        rect: Optional[tuple],
+        occluded: bool = False,
+        backend: str = "",
+        vis_ms: float = 0.0,
+    ):
+        with self._lock:
+            self._window_status = {
+                "found": bool(found),
+                "title": title,
+                "rect": list(rect) if rect else None,
+                "occluded": bool(occluded),
+                "backend": str(backend or ""),
+                "vis_ms": round(float(vis_ms), 1),
+            }
+
+    def update_release_info(self, info: Dict[str, Any]):
+        with self._lock:
+            self._update_info = dict(info or {})
+
+    def set_ignored_update_version(self, ver: str):
+        with self._lock:
+            v = str(ver or "").strip()
+            self.config["ignored_update_version"] = v
+            if self._update_info:
+                self._update_info["ignored_version"] = v
 
     def _build_plan_rows_locked(self, preset: Dict[str, Any], round_num: int) -> List[Dict[str, Any]]:
         rows: List[Dict[str, Any]] = []
@@ -155,7 +200,7 @@ class BurstRotationEngine:
                     self.in_full_burst_latched = False
                     self.fb_enter_ts = None
                     self.fb_exit_ts = None
-                    self._portrait_reset_pending = True
+                    self._invalidate_portraits_locked()
                     self._combat_reset_done = True
                     self._log("reset", "脱战归零至第 1 轮")
                 return None
@@ -366,6 +411,9 @@ class BurstRotationEngine:
                 "fb_ratio": an.fb_ratio,
                 "has_slide_gap": an.has_slide_gap,
                 "portraits_ready": an.portraits_ready,
+                "portraits_verified": an.portraits_verified,
+                "window_status": copy.deepcopy(self._window_status),
+                "update_info": copy.deepcopy(self._update_info),
                 "live_cards": live_cards,
                 "current_plan": cur_rows,
                 "next_plan": next_rows,
@@ -391,7 +439,7 @@ class BurstRotationEngine:
             if merged.get("active_preset_id") != old_preset_id:
                 self.round_num = 1
                 self.stage_locked = False
-                self._portrait_reset_pending = True
+                self._invalidate_portraits_locked()
                 self._log("preset", f"切换配队: {self.get_active_preset().get('name')}")
             else:
                 self.stage_locked = False
@@ -433,6 +481,7 @@ class BurstRotationEngine:
                     self.config["active_preset_id"] = preset_id
                     self.round_num = 1
                     self.stage_locked = False
+                    self._invalidate_portraits_locked()
                     self._log("preset", f"切换配队: {p.get('name')}")
                     return p
             return None
@@ -452,5 +501,6 @@ class BurstRotationEngine:
             self.config["active_preset_id"] = nxt.get("id")
             self.round_num = 1
             self.stage_locked = False
+            self._invalidate_portraits_locked()
             self._log("preset", f"切换配队: {nxt.get('name')}")
             return nxt

@@ -34,6 +34,39 @@ VK_F8 = 0x77
 VK_F9 = 0x78
 VK_F10 = 0x79
 
+GW_HWNDPREV = 3
+GWL_EXSTYLE = -20
+WS_EX_LAYERED = 0x00080000
+WS_EX_TRANSPARENT = 0x00000020
+WS_EX_TOOLWINDOW = 0x00000080
+WS_EX_NOACTIVATE = 0x08000000
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+PROCESS_TERMINATE = 0x0001
+SYNCHRONIZE = 0x00100000
+STILL_ACTIVE = 259
+ERROR_ACCESS_DENIED = 5
+WAIT_OBJECT_0 = 0x00000000
+DWMWA_CLOAKED = 14
+MB_YESNOCANCEL = 0x00000003
+MB_ICONINFORMATION = 0x00000040
+MB_SETFOREGROUND = 0x00010000
+MB_TOPMOST = 0x00040000
+IDYES = 6
+IDNO = 7
+IDCANCEL = 2
+
+try:
+    dwmapi = ctypes.windll.dwmapi
+    dwmapi.DwmGetWindowAttribute.argtypes = [
+        wintypes.HWND,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+    ]
+    dwmapi.DwmGetWindowAttribute.restype = ctypes.HRESULT
+except Exception:
+    dwmapi = None
+
 ULONG_PTR = ctypes.c_uint64 if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_uint32
 WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
@@ -114,6 +147,8 @@ user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
 user32.GetAsyncKeyState.restype = wintypes.SHORT
 user32.GetForegroundWindow.argtypes = []
 user32.GetForegroundWindow.restype = wintypes.HWND
+user32.MessageBoxW.argtypes = [wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.UINT]
+user32.MessageBoxW.restype = ctypes.c_int
 user32.AllowSetForegroundWindow.argtypes = [wintypes.DWORD]
 user32.AllowSetForegroundWindow.restype = wintypes.BOOL
 user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
@@ -158,8 +193,35 @@ user32.ClientToScreen.argtypes = [wintypes.HWND, ctypes.POINTER(POINT)]
 user32.ClientToScreen.restype = wintypes.BOOL
 user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
 user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+user32.GetClassNameW.restype = ctypes.c_int
+user32.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
+user32.GetWindow.restype = wintypes.HWND
+user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+user32.GetWindowLongW.restype = wintypes.LONG
 user32.GetSystemMetrics.argtypes = [ctypes.c_int]
 user32.GetSystemMetrics.restype = ctypes.c_int
+user32.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+user32.SetProcessDpiAwarenessContext.restype = wintypes.BOOL
+kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+kernel32.OpenProcess.restype = wintypes.HANDLE
+kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+kernel32.CloseHandle.restype = wintypes.BOOL
+kernel32.QueryFullProcessImageNameW.argtypes = [
+    wintypes.HANDLE,
+    wintypes.DWORD,
+    wintypes.LPWSTR,
+    ctypes.POINTER(wintypes.DWORD),
+]
+kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+kernel32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+kernel32.TerminateProcess.restype = wintypes.BOOL
+kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+kernel32.WaitForSingleObject.restype = wintypes.DWORD
+kernel32.GetLastError.argtypes = []
+kernel32.GetLastError.restype = wintypes.DWORD
 
 gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
 gdi32.CreateCompatibleDC.restype = wintypes.HDC
@@ -195,6 +257,11 @@ gdi32.BitBlt.restype = wintypes.BOOL
 # ---------------- DPI & Elevation ----------------
 
 def set_dpi_aware():
+    try:
+        if user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)):
+            return
+    except Exception:
+        pass
     try:
         ctypes.windll.shcore.SetProcessDpiAwareness(2)
     except Exception:
@@ -254,10 +321,243 @@ def get_foreground_hwnd() -> int:
     return int(user32.GetForegroundWindow() or 0)
 
 
+_EXCLUDED_CLASSES = {
+    "chrome_widgetwin_1",
+    "mozillawindowclass",
+    "cabinetwclass",
+    "consolewindowclass",
+    "cascadia_hosting_window_class",
+    "nikkeburstassistoverlay",
+    "txguifoundation",
+    "applicationframewindow",
+}
+
+_EXCLUDED_EXES = {
+    "chrome.exe",
+    "msedge.exe",
+    "firefox.exe",
+    "brave.exe",
+    "opera.exe",
+    "vivaldi.exe",
+    "360chrome.exe",
+    "explorer.exe",
+    "qq.exe",
+    "wechat.exe",
+    "weixin.exe",
+    "cmd.exe",
+    "powershell.exe",
+    "pwsh.exe",
+    "windowsterminal.exe",
+    "python.exe",
+    "pythonw.exe",
+    "nikke-burst-assist.exe",
+    "nikke_launcher.exe",
+    "launcher.exe",
+    "wegame.exe",
+}
+
+_EXCLUDED_TITLE_SUBSTRS = (
+    "爆裂轴助手",
+    "burst assist",
+    "overlay",
+    "nikke photos",
+    "launcher",
+    "启动器",
+)
+
+_SHELL_OCCLUDE_IGNORE_CLASSES = {
+    "shell_traywnd",
+    "shell_secondarytraywnd",
+    "progman",
+    "workerw",
+    "nikkeburstassistoverlay",
+}
+
+
+def _get_process_exe_name(pid: int) -> str:
+    if pid <= 0:
+        return ""
+    handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+    if not handle:
+        return ""
+    try:
+        size = wintypes.DWORD(520)
+        buf = ctypes.create_unicode_buffer(size.value)
+        if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+            return os.path.basename(buf.value)
+    except Exception:
+        pass
+    finally:
+        kernel32.CloseHandle(handle)
+    return ""
+
+
+def is_process_alive(pid: int) -> bool:
+    """Return True if process with pid is still running (handles access-denied safely)."""
+    if pid <= 0:
+        return False
+    handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+    if not handle:
+        return int(kernel32.GetLastError()) == ERROR_ACCESS_DENIED
+    try:
+        code = wintypes.DWORD(0)
+        ok = bool(kernel32.GetExitCodeProcess(handle, ctypes.byref(code)))
+        return bool(ok and code.value == STILL_ACTIVE)
+    except Exception:
+        return False
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def find_existing_assist_pids(own_pid: Optional[int] = None) -> List[int]:
+    """Find PIDs of other running NIKKE Burst Assist instances via their dedicated overlay window class."""
+    self_pid = int(own_pid if own_pid is not None else os.getpid())
+    pids = set()
+
+    @WNDENUMPROC
+    def _enum_cb(hwnd, _lparam):
+        cbuf = ctypes.create_unicode_buffer(128)
+        cn_len = user32.GetClassNameW(hwnd, cbuf, 128)
+        if cn_len > 0 and cbuf.value[:cn_len] == "NikkeBurstAssistOverlay":
+            pid = wintypes.DWORD(0)
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            p_val = int(pid.value)
+            if p_val > 0 and p_val != self_pid:
+                pids.add(p_val)
+        return True
+
+    user32.EnumWindows(_enum_cb, 0)
+    return sorted(pids)
+
+
+def terminate_assist_pid(pid: int, timeout_ms: int = 1500) -> bool:
+    """Safely terminate an existing NIKKE Burst Assist process after verifying exe whitelist."""
+    if pid <= 0 or pid == os.getpid():
+        return False
+    exe_low = _get_process_exe_name(int(pid)).lower()
+    if exe_low and exe_low not in {"python.exe", "pythonw.exe", "nikke-burst-assist.exe"}:
+        return False
+    handle = kernel32.OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, False, int(pid))
+    if not handle:
+        return False
+    try:
+        if not kernel32.TerminateProcess(handle, 0):
+            return False
+        kernel32.WaitForSingleObject(handle, max(100, int(timeout_ms)))
+    except Exception:
+        return False
+    finally:
+        kernel32.CloseHandle(handle)
+    return not is_process_alive(int(pid))
+
+
+def _classify_nikke_candidate(
+    title: str,
+    class_name: str,
+    exe_name: str,
+    pid: int,
+    keywords: Sequence[str],
+    own_pid: int = 0,
+) -> int:
+    """Return priority tier (0=reject, 1=keyword, 2=exe/Unity, 3=nikke.exe+UnityWndClass)."""
+    if own_pid and pid == own_pid:
+        return 0
+
+    lowered_keywords = [str(k).lower() for k in keywords if str(k).strip()]
+    exe_low = (exe_name or "").lower()
+    cls_low = (class_name or "").lower()
+    t_low = (title or "").lower()
+
+    if exe_low == "nikke.exe" and cls_low == "unitywndclass":
+        return 3
+    if exe_low == "nikke.exe" and not any(bad in t_low for bad in ("launcher", "启动器")):
+        return 2
+    if cls_low == "unitywndclass" and any(k in t_low for k in lowered_keywords):
+        return 2
+    if (
+        cls_low in _EXCLUDED_CLASSES
+        or exe_low in _EXCLUDED_EXES
+        or any(bad in t_low for bad in _EXCLUDED_TITLE_SUBSTRS)
+    ):
+        return 0
+    if any(k in t_low for k in lowered_keywords):
+        return 1
+    return 0
+
+
+def is_region_occluded_above(
+    target_hwnd: int,
+    rect: Tuple[int, int, int, int],
+    ignore_hwnds: Sequence[int] = (),
+    min_overlap_ratio: float = 0.18,
+) -> bool:
+    """Return True if a visible non-overlay window above target_hwnd covers >= min_overlap_ratio of rect."""
+    try:
+        if not target_hwnd:
+            return False
+        if get_foreground_hwnd() == int(target_hwnd):
+            return False
+        rx0, ry0, rx1, ry1 = [int(v) for v in rect]
+        rw = rx1 - rx0
+        rh = ry1 - ry0
+        if rw <= 0 or rh <= 0:
+            return False
+        rect_area = float(rw * rh)
+        ignore_set = {int(h) for h in ignore_hwnds if h}
+
+        cur = int(target_hwnd)
+        for _ in range(200):
+            cur = int(user32.GetWindow(cur, GW_HWNDPREV) or 0)
+            if not cur:
+                break
+            if cur in ignore_set:
+                continue
+            if not user32.IsWindowVisible(cur) or user32.IsIconic(cur):
+                continue
+
+            if dwmapi is not None:
+                cloaked = wintypes.DWORD(0)
+                hr = dwmapi.DwmGetWindowAttribute(
+                    cur,
+                    DWMWA_CLOAKED,
+                    ctypes.byref(cloaked),
+                    ctypes.sizeof(cloaked),
+                )
+                if hr == 0 and cloaked.value != 0:
+                    continue
+
+            ex_style = int(user32.GetWindowLongW(cur, GWL_EXSTYLE))
+            if (ex_style & WS_EX_LAYERED) and (ex_style & WS_EX_TRANSPARENT):
+                continue
+            if (ex_style & WS_EX_TOOLWINDOW) or (ex_style & WS_EX_NOACTIVATE):
+                continue
+
+            cbuf = ctypes.create_unicode_buffer(128)
+            cn_len = user32.GetClassNameW(cur, cbuf, 128)
+            cls_low = cbuf.value[:cn_len].lower() if cn_len > 0 else ""
+            if cls_low in _SHELL_OCCLUDE_IGNORE_CLASSES:
+                continue
+
+            wr = wintypes.RECT()
+            if not user32.GetWindowRect(cur, ctypes.byref(wr)):
+                continue
+            ix0 = max(rx0, int(wr.left))
+            iy0 = max(ry0, int(wr.top))
+            ix1 = min(rx1, int(wr.right))
+            iy1 = min(ry1, int(wr.bottom))
+            if ix1 > ix0 and iy1 > iy0:
+                overlap_area = float((ix1 - ix0) * (iy1 - iy0))
+                if (overlap_area / rect_area) >= min_overlap_ratio:
+                    return True
+        return False
+    except Exception:
+        return False
+
+
 def find_nikke_window(keywords: Sequence[str]) -> Dict[str, Any]:
     """Locate visible, non-iconic NIKKE window and return its geometry."""
-    lowered = [str(k).lower() for k in keywords if str(k).strip()]
-    matches: List[Tuple[int, Dict[str, Any]]] = []
+    own_pid = os.getpid()
+    matches: List[Tuple[Tuple[int, int], Dict[str, Any]]] = []
 
     @WNDENUMPROC
     def enum_cb(hwnd, _lparam):
@@ -267,8 +567,21 @@ def find_nikke_window(keywords: Sequence[str]) -> Dict[str, Any]:
                 buf = ctypes.create_unicode_buffer(n + 1)
                 user32.GetWindowTextW(hwnd, buf, n + 1)
                 title = buf.value
-                t_low = title.lower()
-                if any(k in t_low for k in lowered):
+                cbuf = ctypes.create_unicode_buffer(128)
+                cn_len = user32.GetClassNameW(hwnd, cbuf, 128)
+                class_name = cbuf.value[:cn_len] if cn_len > 0 else ""
+                pid = wintypes.DWORD(0)
+                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                exe_name = _get_process_exe_name(int(pid.value))
+                tier = _classify_nikke_candidate(
+                    title=title,
+                    class_name=class_name,
+                    exe_name=exe_name,
+                    pid=int(pid.value),
+                    keywords=keywords,
+                    own_pid=own_pid,
+                )
+                if tier > 0:
                     cr = wintypes.RECT()
                     if user32.GetClientRect(hwnd, ctypes.byref(cr)):
                         cw = int(cr.right - cr.left)
@@ -278,15 +591,15 @@ def find_nikke_window(keywords: Sequence[str]) -> Dict[str, Any]:
                             user32.ClientToScreen(hwnd, ctypes.byref(pt))
                             wr = wintypes.RECT()
                             user32.GetWindowRect(hwnd, ctypes.byref(wr))
-                            pid = wintypes.DWORD(0)
-                            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
                             matches.append((
-                                cw * ch,
+                                (tier, cw * ch),
                                 {
                                     "found": True,
                                     "hwnd": int(hwnd),
                                     "pid": int(pid.value),
                                     "title": title,
+                                    "class_name": class_name,
+                                    "exe_name": exe_name,
                                     "win_rect": (
                                         int(wr.left),
                                         int(wr.top),
@@ -310,6 +623,8 @@ def find_nikke_window(keywords: Sequence[str]) -> Dict[str, Any]:
         "hwnd": None,
         "pid": None,
         "title": None,
+        "class_name": None,
+        "exe_name": None,
         "win_rect": None,
         "client_rect": (0, 0, sw, sh),
     }
@@ -373,8 +688,33 @@ class FastCapture:
         self.w = w
         self.h = h
 
+    @staticmethod
+    def _compute_clamped_dxgi_region(
+        x: int,
+        y: int,
+        w: int,
+        h: int,
+        max_w: int,
+        max_h: int,
+    ) -> Optional[Tuple[Tuple[int, int, int, int], Tuple[int, int]]]:
+        """Clamp capture rect to primary DXGI desktop if >= 50% visible; return ((ix0, iy0, ix1, iy1), (ox, oy))."""
+        if w <= 0 or h <= 0 or max_w <= 0 or max_h <= 0:
+            return None
+        ix0 = max(0, int(x))
+        iy0 = max(0, int(y))
+        ix1 = min(int(max_w), int(x + w))
+        iy1 = min(int(max_h), int(y + h))
+        if ix1 <= ix0 or iy1 <= iy0:
+            return None
+        visible_ratio = float((ix1 - ix0) * (iy1 - iy0)) / float(w * h)
+        if visible_ratio < 0.50:
+            return None
+        return (ix0, iy0, ix1, iy1), (ix0 - int(x), iy0 - int(y))
+
     def _in_primary_bounds(self, x: int, y: int, w: int, h: int) -> bool:
-        return x >= 0 and y >= 0 and w > 0 and h > 0 and (x + w) <= self.screen_w and (y + h) <= self.screen_h
+        max_w = int(getattr(self._dx, "width", self.screen_w)) if self._dx is not None else self.screen_w
+        max_h = int(getattr(self._dx, "height", self.screen_h)) if self._dx is not None else self.screen_h
+        return x >= 0 and y >= 0 and w > 0 and h > 0 and (x + w) <= max_w and (y + h) <= max_h
 
     def grab_bitblt(self, x: int, y: int, w: int, h: int) -> Optional[np.ndarray]:
         if w <= 0 or h <= 0:
@@ -390,30 +730,47 @@ class FastCapture:
         except Exception:
             return None
 
+    def _grab_dxgi_clamped(self, x: int, y: int, w: int, h: int) -> Tuple[bool, Optional[np.ndarray]]:
+        """Attempt DXGI grab clamped to primary output. Returns (dxgi_eligible, frame_or_None)."""
+        if self._dx is None:
+            return False, None
+        max_w = int(getattr(self._dx, "width", self.screen_w))
+        max_h = int(getattr(self._dx, "height", self.screen_h))
+        clamped = self._compute_clamped_dxgi_region(x, y, w, h, max_w, max_h)
+        if clamped is None:
+            return False, None
+        region, (ox, oy) = clamped
+        try:
+            frame = self._dx.grab(region=region)
+        except Exception:
+            return False, None
+        if frame is None:
+            return True, None
+        if ox == 0 and oy == 0 and frame.shape[1] == w and frame.shape[0] == h:
+            return True, frame
+        canvas = np.zeros((int(h), int(w), 3), dtype=np.uint8)
+        fh, fw = frame.shape[:2]
+        canvas[oy : oy + fh, ox : ox + fw] = frame
+        return True, canvas
+
     def grab_client(self, x: int, y: int, w: int, h: int) -> Tuple[Optional[np.ndarray], str]:
         """Single-shot non-blocking grab. Under DXGI returns None immediately when screen hasn't changed."""
-        if self._dx is not None and self._in_primary_bounds(x, y, w, h):
-            try:
-                frame = self._dx.grab(region=(int(x), int(y), int(x + w), int(y + h)))
-                return frame, "DXGI"
-            except Exception:
-                pass
+        dx_ok, frame = self._grab_dxgi_clamped(x, y, w, h)
+        if dx_ok:
+            return frame, "DXGI"
         frame = self.grab_bitblt(x, y, w, h)
         return (frame.copy() if frame is not None else None), "BitBlt"
 
     def grab_sync(self, x: int, y: int, w: int, h: int, retries: int = 6) -> Tuple[Optional[np.ndarray], str]:
         """Synchronous grab guaranteed to return a frame when available (retries DXGI then BitBlt)."""
-        if self._dx is not None and self._in_primary_bounds(x, y, w, h):
-            region = (int(x), int(y), int(x + w), int(y + h))
-            for idx in range(max(1, retries)):
-                try:
-                    frame = self._dx.grab(region=region)
-                    if frame is not None:
-                        return np.ascontiguousarray(frame), "DXGI"
-                except Exception:
-                    break
-                if idx + 1 < retries:
-                    time.sleep(0.012)
+        for idx in range(max(1, retries)):
+            dx_ok, frame = self._grab_dxgi_clamped(x, y, w, h)
+            if not dx_ok:
+                break
+            if frame is not None:
+                return np.ascontiguousarray(frame), "DXGI"
+            if idx + 1 < retries:
+                time.sleep(0.012)
         frame = self.grab_bitblt(x, y, w, h)
         return (frame.copy() if frame is not None else None), "BitBlt"
 
@@ -604,3 +961,9 @@ def open_url_in_foreground(url: str, title_hint: str = "NIKKE 爆裂轴助手"):
             time.sleep(0.15)
 
     threading.Thread(target=_worker, daemon=True).start()
+
+
+def show_update_dialog(title: str, message: str) -> int:
+    """Show topmost Win32 Yes/No/Cancel dialog for version updates; returns IDYES/IDNO/IDCANCEL."""
+    flags = MB_YESNOCANCEL | MB_ICONINFORMATION | MB_SETFOREGROUND | MB_TOPMOST
+    return int(user32.MessageBoxW(None, str(message), str(title), flags))

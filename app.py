@@ -3,19 +3,23 @@ from collections import deque
 import copy
 import ctypes
 import json
+import os
+import socket
 import sys
 import threading
 import time
 import traceback
 import urllib.request
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
 
 from input_win32 import (
     INPUT,
+    IDCANCEL,
+    IDYES,
     VK_END,
     VK_F6,
     VK_F7,
@@ -26,20 +30,33 @@ from input_win32 import (
     VK_PRIOR,
     FastCapture,
     HotkeyPoller,
+    _classify_nikke_candidate,
     build_elevate_command,
     elevate_self,
+    find_existing_assist_pids,
     find_nikke_window,
     get_foreground_hwnd,
     is_admin,
+    is_process_alive,
+    is_region_occluded_above,
     kernel32,
     open_url_in_foreground,
     resolve_vk,
     send_key_tap,
     set_dpi_aware,
+    show_update_dialog,
+    terminate_assist_pid,
     user32,
 )
 from overlay import BurstOverlayRenderer, LayeredOverlay
 from state_machine import BurstRotationEngine
+from updater import (
+    UpdateManager,
+    get_current_version,
+    is_newer_version,
+    parse_version,
+    summarize_release_notes,
+)
 from vision import BurstCard, BurstVision, FrameAnalysis
 from web_panel import WebPanelServer, render_panel_html, save_config_atomic
 
@@ -92,6 +109,67 @@ def ensure_config_file(app_dir: Path, bundle_dir: Path) -> Path:
 
 def load_config(cfg_path: Path) -> Dict[str, Any]:
     return json.loads(cfg_path.read_text(encoding="utf-8"))
+
+
+def _update_game_auto_exit_state(
+    enabled: bool,
+    seen_pid: Optional[int],
+    game_alive: bool,
+    closed_since: Optional[float],
+    now: float,
+    delay_s: float = 5.0,
+) -> Tuple[Optional[float], bool]:
+    """Track continuous game-closed duration after game PID was seen; return (closed_since, should_exit)."""
+    if not seen_pid or game_alive:
+        return None, False
+    since = now if closed_since is None else closed_since
+    if not enabled:
+        return since, False
+    return since, bool((now - since) >= max(0.5, float(delay_s)))
+
+
+def _is_local_port_open(port: int, timeout: float = 0.15) -> bool:
+    try:
+        with socket.create_connection(("127.0.0.1", int(port)), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def _close_existing_instances(web_port: int) -> List[int]:
+    """Gracefully shut down newer instance on web_port and clean up any legacy assist PIDs."""
+    closed_pids: List[int] = []
+    if _is_local_port_open(web_port, timeout=0.15):
+        try:
+            req_bye = urllib.request.Request(
+                f"http://127.0.0.1:{web_port}/api/action",
+                data=json.dumps({"action": "shutdown"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            urllib.request.urlopen(req_bye, timeout=0.4).close()
+        except Exception:
+            pass
+        deadline = time.perf_counter() + 0.8
+        while time.perf_counter() < deadline:
+            if not _is_local_port_open(web_port, timeout=0.10):
+                break
+            time.sleep(0.05)
+
+    for pid in find_existing_assist_pids(os.getpid()):
+        if is_process_alive(pid) and terminate_assist_pid(pid, timeout_ms=1500):
+            closed_pids.append(pid)
+
+    if closed_pids:
+        print(f"[自清理] 已自动关闭旧版后台实例 (PID: {', '.join(str(p) for p in closed_pids)})")
+        time.sleep(0.15)
+
+    if _is_local_port_open(web_port, timeout=0.15):
+        print(
+            f"[警告] 检测到旧版爆裂助手仍在端口 {web_port} 后台运行，"
+            "双开会争抢 DXGI 与热键导致明显变慢！请先切回旧窗口按 End 关闭。"
+        )
+    return closed_pids
 
 
 # ---------------- --check Mode ----------------
@@ -151,6 +229,44 @@ def run_check(app_dir: Path, bundle_dir: Optional[Path] = None) -> int:
         raise AssertionError("Panel HTML missing expected title")
     if "2661540317" not in html or "2661540317@qq.com" not in html:
         raise AssertionError("Panel HTML missing author contact info")
+    assert "autoExitToggle" in html and "退出助手" in html
+    assert "checkUpdatesToggle" in html and "检查更新" in html and "updateBanner" in html
+
+    # Process lifecycle, updater version comparison & game auto-exit regression tests
+    assert user32.MessageBoxW.argtypes == [
+        ctypes.wintypes.HWND,
+        ctypes.wintypes.LPCWSTR,
+        ctypes.wintypes.LPCWSTR,
+        ctypes.wintypes.UINT,
+    ]
+    assert parse_version("v1.0.2") == ((1, 0, 2), 1, "")
+    assert is_newer_version("v1.0.2", "v1.0.1") is True
+    assert is_newer_version("v1.0.10", "v1.0.9") is True
+    assert is_newer_version("v1.0.1", "v1.0.1") is False
+    assert is_newer_version("v1.0.0", "v1.0.1") is False
+    assert is_newer_version("v1.0.1", "v1.0.1-beta1") is True
+    assert is_newer_version("dev", "v1.0.1") is False
+    summary = summarize_release_notes("## 更新日志\n\n- 修复窗口化抓头像\n- 新增自动退出", max_lines=2, max_chars=13)
+    assert "修复窗口化" in summary and "新增自动退出" not in summary and "#" not in summary and summary.endswith("…")
+    um_test = UpdateManager("v1.0.1")
+    um_title, um_msg = um_test.build_popup_text({
+        "current_version": "v1.0.1",
+        "latest_version": "v1.0.2",
+        "notes": "• 测试更新",
+    })
+    assert "v1.0.2" in um_title and "v1.0.1" in um_msg and "测试更新" in um_msg
+    um_test.ignore_version("v1.0.2")
+    assert um_test.get_status()["ignored_version"] == "v1.0.2"
+    assert is_process_alive(os.getpid()) is True
+    assert is_process_alive(999999) is False
+    assert os.getpid() not in find_existing_assist_pids(os.getpid())
+    assert terminate_assist_pid(os.getpid()) is False
+    assert _update_game_auto_exit_state(True, None, False, None, 10.0, 5.0) == (None, False)
+    assert _update_game_auto_exit_state(True, 1234, True, 8.0, 10.0, 5.0) == (None, False)
+    assert _update_game_auto_exit_state(True, 1234, False, None, 10.0, 5.0) == (10.0, False)
+    assert _update_game_auto_exit_state(True, 1234, False, 10.0, 12.0, 5.0) == (10.0, False)
+    assert _update_game_auto_exit_state(True, 1234, False, 10.0, 15.1, 5.0) == (10.0, True)
+    assert _update_game_auto_exit_state(False, 1234, False, 10.0, 15.1, 5.0) == (10.0, False)
 
     keys = {k: resolve_vk(k) for k in cfg.get("burst_keys", ["A", "S", "D", "F", "G"])}
     assert callable(open_url_in_foreground)
@@ -159,10 +275,87 @@ def run_check(app_dir: Path, bundle_dir: Optional[Path] = None) -> int:
     assert user32.AttachThreadInput.argtypes == [ctypes.wintypes.DWORD, ctypes.wintypes.DWORD, ctypes.wintypes.BOOL]
     assert kernel32.GetCurrentThreadId.restype == ctypes.wintypes.DWORD
 
+    # Window candidate classification regression tests (browser/photo/launcher isolation)
+    kw_list = ["胜利女神", "NIKKE"]
+    assert _classify_nikke_candidate("胜利女神：新的希望", "UnityWndClass", "nikke.exe", 1234, kw_list, own_pid=9999) == 3
+    assert _classify_nikke_candidate("NIKKE 爆裂轴助手 · 配置面板 - Google Chrome", "Chrome_WidgetWin_1", "chrome.exe", 2001, kw_list, own_pid=9999) == 0
+    assert _classify_nikke_candidate("NIKKE Photos", "Chrome_WidgetWin_1", "NIKKE Photos.exe", 2002, kw_list, own_pid=9999) == 0
+    assert _classify_nikke_candidate("NIKKE Launcher", "Qt5152QWindowIcon", "nikke_launcher.exe", 2003, kw_list, own_pid=9999) == 0
+    assert _classify_nikke_candidate("胜利女神：新的希望", "UnityWndClass", "nikke.exe", 9999, kw_list, own_pid=9999) == 0
+
+    # Vision pause-icon combat gating & portrait quality hierarchy tests
+    from vision import DEFAULT_BOT_X_OFFSETS
+    tv = BurstVision(keycap_path)
+    sx0, _, sw_s, sh_s = tv.get_right_strip_bounds(2560, 1440)
+    pos_strip = np.full((sh_s, sw_s, 3), 120, dtype=np.uint8)
+    pos_strip[22:72, (2560 - 66 - sx0):(2560 - 16 - sx0)] = (10, 10, 10)
+    pos_strip[32:60, (2560 - 50 - sx0):(2560 - 45 - sx0)] = (180, 180, 180)
+    pos_strip[32:60, (2560 - 38 - sx0):(2560 - 33 - sx0)] = (180, 180, 180)
+    assert tv._check_in_combat_strip(pos_strip, 2560, 1440, sx0) is True
+    assert tv._check_in_combat_strip((pos_strip * 0.5).astype(np.uint8), 2560, 1440, sx0) is True
+    assert tv._check_in_combat_strip(np.clip(pos_strip.astype(np.int32) + 40, 0, 255).astype(np.uint8), 2560, 1440, sx0) is True
+
+    sx0_1080, _, sw_1080, sh_1080 = tv.get_right_strip_bounds(1920, 1080)
+    pos_1080 = cv2.resize(pos_strip, (sw_1080, sh_1080), interpolation=cv2.INTER_AREA)
+    assert tv._check_in_combat_strip(pos_1080, 1920, 1080, sx0_1080) is True
+
+    # Clamped DXGI bounds regression tests (Windowed 2K overhanging border/titlebar vs off-monitor)
+    assert FastCapture._compute_clamped_dxgi_region(0, 0, 2560, 1440, 2560, 1440) == ((0, 0, 2560, 1440), (0, 0))
+    assert FastCapture._compute_clamped_dxgi_region(8, 31, 2560, 1440, 2560, 1440) == ((8, 31, 2560, 1440), (0, 0))
+    assert FastCapture._compute_clamped_dxgi_region(2312, 31, 256, 1280, 2560, 1440) == ((2312, 31, 2560, 1311), (0, 0))
+    assert FastCapture._compute_clamped_dxgi_region(-8, -4, 256, 1280, 2560, 1440) == ((0, 0, 248, 1276), (8, 4))
+    assert FastCapture._compute_clamped_dxgi_region(2560, 0, 1920, 1080, 2560, 1440) is None
+
+    assert tv._check_in_combat_strip(np.zeros((sh_s, sw_s, 3), dtype=np.uint8), 2560, 1440, sx0) is False
+    assert tv._check_in_combat_strip(np.full((sh_s, sw_s, 3), (27, 16, 11), dtype=np.uint8), 2560, 1440, sx0) is False
+    grid4_strip = np.zeros((sh_s, sw_s, 3), dtype=np.uint8)
+    grid4_strip[30:43, (2560 - 50 - sx0):(2560 - 37 - sx0)] = 200
+    grid4_strip[30:43, (2560 - 33 - sx0):(2560 - 20 - sx0)] = 200
+    grid4_strip[47:60, (2560 - 50 - sx0):(2560 - 37 - sx0)] = 200
+    grid4_strip[47:60, (2560 - 33 - sx0):(2560 - 20 - sx0)] = 200
+    assert tv._check_in_combat_strip(grid4_strip, 2560, 1440, sx0) is False
+
+    # Menu frame must never populate portraits
+    menu_frame = np.full((720, 1280, 3), (27, 16, 11), dtype=np.uint8)
+    an_menu = tv.analyze(menu_frame, cfg["presets"][0]["slots"], now=1.0)
+    assert an_menu.in_combat is False and len(tv.slot_portraits) == 0
+
+    # Combat frame without HP bars: deferred before 1.2s, fallback at >= 1.2s
+    combat_no_hp = np.full((720, 1280, 3), 90, dtype=np.uint8)
+    combat_no_hp[11:36, 1280 - 33:1280 - 8] = (10, 10, 10)
+    combat_no_hp[16:30, 1280 - 25:1280 - 22] = (180, 180, 180)
+    combat_no_hp[16:30, 1280 - 19:1280 - 16] = (180, 180, 180)
+    tv.analyze(combat_no_hp, cfg["presets"][0]["slots"], now=2.0)
+    assert len(tv.slot_portraits) == 0
+    tv.analyze(combat_no_hp, cfg["presets"][0]["slots"], now=3.3)
+    assert len(tv.slot_portraits) == 5 and tv.portraits_verified is False
+
+    # Combat frame with 5 HP bars (including bright-white Slot 2 Crown): must overwrite all 5 fallback crops
+    combat_hp = combat_no_hp.copy()
+    s_720 = 720.0 / 1440.0
+    for idx_s, (o0, o1) in enumerate(DEFAULT_BOT_X_OFFSETS, 1):
+        bx0 = int(round(640 + (o0 + 10) * s_720))
+        bx1 = int(round(640 + (o1 - 10) * s_720))
+        fy0 = int(round(1180 * s_720))
+        fy1 = int(round(1360 * s_720))
+        color = (245, 245, 245) if idx_s == 2 else (40 * idx_s, 180, 80)
+        combat_hp[fy0:fy1, bx0:bx1] = color
+        combat_hp[int(round(1372 * s_720)):int(round(1384 * s_720)), bx0:bx1] = (240, 240, 240)
+    an_hp = tv.analyze(combat_hp, cfg["presets"][0]["slots"], now=4.0)
+    assert an_hp.portraits_verified is True and len(tv.slot_portraits) == 5
+    assert float(tv.slot_portraits[2].mean()) > 220.0
+    prev_slot2_mean = float(tv.slot_portraits[2].mean())
+
+    # Occlusion guard must prevent overwriting verified portraits
+    combat_dark = combat_hp.copy()
+    combat_dark[int(round(1175 * s_720)):int(round(1365 * s_720)), :] = 20
+    tv.analyze(combat_dark, cfg["presets"][0]["slots"], now=5.0, allow_portrait_update=False)
+    assert abs(float(tv.slot_portraits[2].mean()) - prev_slot2_mean) < 1e-3
+
     # Synthetic BurstRotationEngine self-tests (zero screenshots required)
     test_cfg = copy.deepcopy(cfg)
     test_cfg["mode"] = "auto"
-    test_cfg["active_preset_id"] = "crown_mast_rh"
+    test_cfg["active_preset_id"] = "crown_mast_std"
     test_cfg["stage_settle_ms"] = 0
 
     b2_cards = [
@@ -220,8 +413,19 @@ def run_check(app_dir: Path, bundle_dir: Optional[Path] = None) -> int:
     cmd_rec = eng_rec.step(an_ready, now=1.50)
     assert cmd_rec is not None and cmd_rec["key"] == "A"
 
+    # Immediate thumbnail clear on reset_portraits / preset switch
+    eng_thumb = BurstRotationEngine(test_cfg)
+    eng_thumb.update_thumbnails({"1": "data:image/jpeg;base64,abc"})
+    assert eng_thumb.get_snapshot()["thumbnails"].get("1") == "data:image/jpeg;base64,abc"
+    eng_thumb.request_portrait_reset()
+    assert eng_thumb.get_snapshot()["thumbnails"] == {}
+    eng_thumb.update_thumbnails({"1": "data:image/jpeg;base64,def"})
+    eng_thumb.select_preset("crown_mast_std")
+    assert eng_thumb.get_snapshot()["thumbnails"] == {}
+
     # WebPanelServer smoke test on ephemeral port 0
-    srv = WebPanelServer(eng, cfg_path, port=0, reset_portraits_cb=None)
+    shutdown_called = threading.Event()
+    srv = WebPanelServer(eng, cfg_path, port=0, reset_portraits_cb=None, shutdown_cb=shutdown_called.set)
     srv.start()
     try:
         with urllib.request.urlopen(srv.url, timeout=3) as resp:
@@ -248,6 +452,15 @@ def run_check(app_dir: Path, bundle_dir: Optional[Path] = None) -> int:
         with urllib.request.urlopen(req_rst, timeout=3) as resp:
             assert resp.status == 200
         assert eng.round_num == 1
+        req_shut = urllib.request.Request(
+            srv.url + "api/action",
+            data=json.dumps({"action": "shutdown"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req_shut, timeout=3) as resp:
+            assert resp.status == 200
+        assert shutdown_called.is_set()
     finally:
         srv.stop()
 
@@ -268,13 +481,75 @@ def run_live(app_dir: Path, bundle_dir: Optional[Path] = None, open_ui: bool = F
 
     cfg_path = ensure_config_file(app_dir, b_dir)
     cfg = load_config(cfg_path)
+    cur_ver = get_current_version(app_dir, b_dir)
     engine = BurstRotationEngine(cfg)
+    updater = UpdateManager(cur_ver, ignored_version=str(cfg.get("ignored_update_version", "")))
+    engine.update_release_info(updater.get_status())
     vision = BurstVision(resolve_asset_path(app_dir, b_dir, "assets/keycap_ring.png"))
     capturer = FastCapture()
     renderer = BurstOverlayRenderer()
 
     web_port = int(cfg.get("web_port", 18642))
-    web_srv = WebPanelServer(engine, cfg_path, port=web_port, reset_portraits_cb=None)
+    _close_existing_instances(web_port)
+
+    shutdown_event = threading.Event()
+
+    def _handle_update_found(status: Dict[str, Any]):
+        latest = str(status.get("latest_version") or "")
+        rel_url = str(status.get("release_url") or "")
+        print(f"[更新提醒] 发现新版本 {latest}（当前 {cur_ver}）：{rel_url}")
+        engine.update_release_info(updater.get_status())
+
+        def _popup_worker():
+            # Wait up to 60s while player is actively in combat so popup never steals mid-fight focus
+            for _ in range(60):
+                if shutdown_event.is_set():
+                    return
+                if not engine.last_analysis.in_combat:
+                    break
+                time.sleep(1.0)
+            if shutdown_event.is_set():
+                return
+            title, msg = updater.build_popup_text(status)
+            choice = show_update_dialog(title, msg)
+            if choice == IDYES:
+                open_url_in_foreground(rel_url)
+            elif choice == IDCANCEL:
+                updater.ignore_version(latest)
+                engine.set_ignored_update_version(latest)
+                try:
+                    save_config_atomic(cfg_path, engine.get_snapshot()["config"])
+                except Exception:
+                    pass
+                engine.update_release_info(updater.get_status())
+
+        threading.Thread(target=_popup_worker, daemon=True).start()
+
+    def _trigger_manual_update():
+        updater.check_async(
+            manual=True,
+            on_status=engine.update_release_info,
+            on_update=_handle_update_found,
+        )
+
+    def _ignore_update(ver: str):
+        updater.ignore_version(ver)
+        engine.set_ignored_update_version(ver)
+        try:
+            save_config_atomic(cfg_path, engine.get_snapshot()["config"])
+        except Exception:
+            pass
+        engine.update_release_info(updater.get_status())
+
+    web_srv = WebPanelServer(
+        engine,
+        cfg_path,
+        port=web_port,
+        reset_portraits_cb=None,
+        shutdown_cb=shutdown_event.set,
+        check_update_cb=_trigger_manual_update,
+        ignore_update_cb=_ignore_update,
+    )
     web_srv.start()
 
     win_info = find_nikke_window(cfg.get("window_keywords", ["胜利女神", "NIKKE"]))
@@ -295,24 +570,67 @@ def run_live(app_dir: Path, bundle_dir: Optional[Path] = None, open_ui: bool = F
     })
 
     print("=== NIKKE PC 爆裂助手已启动 ===")
+    print(f"当前版本   : {cur_ver}")
     print(f"管理员权限 : {'是' if is_admin() else '否（若游戏提权运行，自动按键可能无效）'}")
     print(f"截屏后端   : {capturer.backend}")
     print(f"Web 配置面板: {web_srv.url}")
+    print("自动关闭   : 启动自动清理旧实例 | 关游戏后自动退出（可在配置面板开关）")
     print("热键说明   : F8 切换提醒/自动 | F7 切预设 | F6 归零第1轮 | PgUp/PgDn 调轮 | F9 抓诊断包 | F10 打开配置面板 | End 退出")
     print("建议与反馈 : QQ 2661540317 | 邮箱 2661540317@qq.com | https://github.com/sleep-with-stars/nikke-burst-assist/issues\n")
 
     if open_ui:
         open_url_in_foreground(web_srv.url)
 
+    last_update_check_ts = time.perf_counter()
+    if bool(cfg.get("check_updates", True)):
+        updater.check_async(
+            manual=False,
+            on_status=engine.update_release_info,
+            on_update=_handle_update_found,
+            delay_s=1.5,
+        )
+
     last_win_poll = 0.0
     last_overlay_ts = 0.0
     last_topmost_ts = 0.0
     last_thumb_ts = 0.0
     last_full_frame_ts = -10.0
+    last_dxgi_frame_ts = time.perf_counter()
+    last_portrait_rev = -1
+    prev_win_hwnd = win_info.get("hwnd")
+    prev_win_rect = win_info.get("client_rect")
+    tracked_game_pid: Optional[int] = int(win_info["pid"]) if (win_info.get("found") and win_info.get("pid")) else None
+    game_closed_since: Optional[float] = None
+    portrait_occluded = False
+    last_backend = capturer.backend
+    last_vis_ms = 0.0
     last_ov_sig = None
     blackbox = deque(maxlen=60)
     last_strip: Optional[np.ndarray] = None
     last_stall_dump_ts = -10.0
+
+    def _compute_portrait_occluded(w_info: Dict[str, Any]) -> bool:
+        if not w_info.get("found") or not w_info.get("hwnd"):
+            return False
+        wx, wy, ww, wh = w_info["client_rect"]
+        s_w = wh / 1440.0
+        p_rect = (
+            int(round(wx + ww * 0.5 - 420 * s_w)),
+            int(round(wy + 1170 * s_w)),
+            int(round(wx + ww * 0.5 + 420 * s_w)),
+            int(round(wy + 1365 * s_w)),
+        )
+        return is_region_occluded_above(w_info["hwnd"], p_rect, ignore_hwnds=(overlay.hwnd,))
+
+    portrait_occluded = _compute_portrait_occluded(win_info)
+    engine.update_window_status(
+        win_info["found"],
+        win_info.get("title"),
+        win_info["client_rect"],
+        portrait_occluded,
+        backend=last_backend,
+        vis_ms=last_vis_ms,
+    )
 
     def dump_stall_blackbox(reason: str, strip_bgr: Optional[np.ndarray]):
         snap_dbg = engine.get_snapshot()
@@ -338,7 +656,7 @@ def run_live(app_dir: Path, bundle_dir: Optional[Path] = None, open_ui: bool = F
         print(f"[诊断黑匣子] 已保存 debug_stall.log ({reason})，反馈 Bug 时可附带此文件与 debug_stall_strip.png")
 
     try:
-        while True:
+        while not shutdown_event.is_set():
             now = time.perf_counter()
 
             # 1. Global hotkeys
@@ -379,15 +697,63 @@ def run_live(app_dir: Path, bundle_dir: Optional[Path] = None, open_ui: bool = F
                 print(f"[面板] 正在打开配置面板: {web_srv.url}")
                 open_url_in_foreground(web_srv.url)
 
-            # 2. Refresh NIKKE window rect periodically (0.4s)
+            # 2. Refresh NIKKE window rect periodically (0.4s) & periodic 4h update re-check
+            if (now - last_update_check_ts) >= 14400.0:
+                last_update_check_ts = now
+                if bool(engine.config.get("check_updates", True)):
+                    updater.check_async(
+                        manual=False,
+                        on_status=engine.update_release_info,
+                        on_update=_handle_update_found,
+                    )
             if (now - last_win_poll) >= 0.40:
                 last_win_poll = now
                 kw = engine.config.get("window_keywords", ["胜利女神", "NIKKE"])
                 win_info = find_nikke_window(kw)
+                cur_hwnd = win_info.get("hwnd")
+                cur_rect = win_info.get("client_rect")
+                if win_info.get("found") and win_info.get("pid"):
+                    tracked_game_pid = int(win_info["pid"])
+                    game_closed_since = None
+                elif tracked_game_pid is not None:
+                    alive = is_process_alive(tracked_game_pid)
+                    auto_exit_on = bool(engine.config.get("auto_exit_with_game", True))
+                    auto_exit_delay = float(engine.config.get("auto_exit_delay_s", 5.0))
+                    game_closed_since, should_exit = _update_game_auto_exit_state(
+                        auto_exit_on,
+                        tracked_game_pid,
+                        alive,
+                        game_closed_since,
+                        now,
+                        auto_exit_delay,
+                    )
+                    if should_exit:
+                        print("[自动退出] 检测到游戏已关闭，正在安全保存配置并退出...")
+                        shutdown_event.set()
+                        break
+                if cur_hwnd != prev_win_hwnd:
+                    prev_win_hwnd = cur_hwnd
+                    prev_win_rect = cur_rect
+                    vision.reset_portraits()
+                    engine.update_thumbnails({})
+                    last_full_frame_ts = -10.0
+                elif cur_rect != prev_win_rect:
+                    prev_win_rect = cur_rect
+                    last_full_frame_ts = -10.0
+                portrait_occluded = _compute_portrait_occluded(win_info)
+                engine.update_window_status(
+                    win_info["found"],
+                    win_info.get("title"),
+                    win_info["client_rect"],
+                    portrait_occluded,
+                    backend=last_backend,
+                    vis_ms=last_vis_ms,
+                )
 
             # 3. Handle pending portrait resets on main thread BEFORE capture
             if engine.consume_portrait_reset():
                 vision.reset_portraits()
+                engine.update_thumbnails({})
                 last_full_frame_ts = -10.0
 
             # 120+ Hz DXGI right-strip hot-path capture & instant fire
@@ -395,30 +761,108 @@ def run_live(app_dir: Path, bundle_dir: Optional[Path] = None, open_ui: bool = F
             active_slots, burst_keys, key_hold_ms, beep_on = engine.get_hot_params()
             strip_x0, strip_y0, strip_w, strip_h = vision.get_right_strip_bounds(rw, rh)
 
-            use_strip = (
-                vision.slot_portraits
-                and len(vision.slot_portraits) >= 5
-                and engine.stage != "NONE"
-                and ((now - last_full_frame_ts) < 1.5 or engine.stage in ("B1", "B2", "B3"))
+            if not win_info["found"]:
+                frame = None
+                backend = "NONE"
+                analysis = FrameAnalysis(
+                    in_combat=False,
+                    stage="NONE",
+                    portraits_ready=len(vision.slot_portraits) >= 5,
+                    portraits_verified=vision.portraits_verified,
+                )
+                engine.step(analysis, now=now)
+                if engine.consume_portrait_reset():
+                    vision.reset_portraits()
+                    engine.update_thumbnails({})
+                    last_full_frame_ts = -10.0
+                if vision.portrait_revision != last_portrait_rev or (now - last_thumb_ts) >= 1.5:
+                    last_portrait_rev = vision.portrait_revision
+                    last_thumb_ts = now
+                    engine.update_thumbnails(vision.get_portrait_thumbnails_b64())
+                if (now - last_overlay_ts) >= 0.05:
+                    last_overlay_ts = now
+                    overlay.pump_messages()
+                    snap = engine.get_snapshot()
+                    ov_cfg = snap["config"].get("overlay", {})
+                    ov_sig = (
+                        snap["mode"],
+                        snap["round_num"],
+                        snap["stage"],
+                        snap["in_combat"],
+                        snap["game_auto_burst_on"],
+                        int(snap.get("fb_ratio", 0.0) * 20),
+                        tuple((c["key"], c["matched_slot"], c["on_cd"]) for c in snap.get("live_cards", [])),
+                        snap["active_preset"].get("id"),
+                        tuple(sorted(ov_cfg.items())),
+                        win_info["client_rect"],
+                    )
+                    if ov_sig != last_ov_sig:
+                        last_ov_sig = ov_sig
+                        has_warn = snap["mode"] == "auto" and bool(snap.get("game_auto_burst_on", False))
+                        nx, ny, nw, nh = renderer.compute_geometry(win_info["client_rect"], ov_cfg, has_warn=has_warn)
+                        overlay.reposition(nx, ny, nw, nh)
+                        bgra = renderer.render_bgra_premul(snap, ov_cfg, nw, nh)
+                        overlay.present(bgra)
+                if (now - last_topmost_ts) >= 0.50:
+                    last_topmost_ts = now
+                    overlay.keep_topmost()
+                time.sleep(0.05)
+                continue
+
+            full_refresh_s = 1.5
+            use_strip = bool(
+                engine.stage in ("B1", "B2", "B3")
+                or (
+                    vision.slot_portraits
+                    and len(vision.slot_portraits) >= 5
+                    and engine.stage != "NONE"
+                    and (now - last_full_frame_ts) < full_refresh_s
+                )
             )
 
             t_vis0 = time.perf_counter()
             if use_strip:
                 frame, backend = capturer.grab_client(rx + strip_x0, ry + strip_y0, strip_w, strip_h)
+                last_backend = backend
                 if frame is not None:
+                    last_dxgi_frame_ts = now
                     last_strip = frame.copy()
                     analysis = vision.analyze_right_strip(frame, rw, rh, strip_x0, active_slots, burst_keys)
                     vis_ms = (time.perf_counter() - t_vis0) * 1000.0
+                    last_vis_ms = vis_ms
                 else:
                     analysis = engine.last_analysis
                     vis_ms = 0.0
             else:
                 frame, backend = capturer.grab_client(rx, ry, rw, rh)
+                if frame is None and backend == "DXGI" and (now - last_dxgi_frame_ts) >= 0.5:
+                    bb = capturer.grab_bitblt(rx, ry, rw, rh)
+                    if bb is not None:
+                        frame = bb.copy()
+                        backend = "BitBlt"
+                last_backend = backend
                 if frame is not None:
+                    last_dxgi_frame_ts = now
                     last_full_frame_ts = now
                     last_strip = frame[:strip_h, strip_x0:].copy()
-                    analysis = vision.analyze(frame, active_slots, burst_keys, now=now)
+                    portrait_occluded = _compute_portrait_occluded(win_info)
+                    analysis = vision.analyze(
+                        frame,
+                        active_slots,
+                        burst_keys,
+                        now=now,
+                        allow_portrait_update=not portrait_occluded,
+                    )
                     vis_ms = (time.perf_counter() - t_vis0) * 1000.0
+                    last_vis_ms = vis_ms
+                    engine.update_window_status(
+                        win_info["found"],
+                        win_info.get("title"),
+                        win_info["client_rect"],
+                        portrait_occluded,
+                        backend=last_backend,
+                        vis_ms=last_vis_ms,
+                    )
                 else:
                     analysis = engine.last_analysis if engine.last_analysis.in_combat else None
                     vis_ms = 0.0
@@ -431,7 +875,7 @@ def run_live(app_dir: Path, bundle_dir: Optional[Path] = None, open_ui: bool = F
                     play_beep(beep_on, 1350, 50)
                     print(
                         f"[释放] 第{engine.round_num}轮 {cmd['stage']} -> 按 {cmd['key']} ({cmd['name']}) | "
-                        f"视觉{vis_ms:.1f}ms 响应{cmd['response_ms']:.1f}ms"
+                        f"{backend}/{'strip' if use_strip else 'full'} 视觉{vis_ms:.1f}ms 响应{cmd['response_ms']:.1f}ms"
                     )
 
                 if frame is not None or cmd is not None:
@@ -458,9 +902,11 @@ def run_live(app_dir: Path, bundle_dir: Optional[Path] = None, open_ui: bool = F
 
                 if engine.consume_portrait_reset():
                     vision.reset_portraits()
+                    engine.update_thumbnails({})
                     last_full_frame_ts = -10.0
 
-            if (now - last_thumb_ts) >= 1.0:
+            if vision.portrait_revision != last_portrait_rev or (now - last_thumb_ts) >= 1.5:
+                last_portrait_rev = vision.portrait_revision
                 last_thumb_ts = now
                 engine.update_thumbnails(vision.get_portrait_thumbnails_b64())
 

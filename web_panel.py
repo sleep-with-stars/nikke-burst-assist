@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Optional, Tuple
 
 
-PANEL_VERSION = "2026-12-12-v5"
+PANEL_VERSION = "2026-12-12-v9"
 
 PANEL_HTML = r"""<!doctype html>
 <html lang="zh-CN">
@@ -62,6 +62,8 @@ PANEL_HTML = r"""<!doctype html>
   button:hover { border-color: rgba(255,255,255,0.28); background: #202e4a; }
   .btn-primary { background: #0284c7; border-color: #38bdf8; color: #fff; font-weight: 600; }
   .btn-primary:hover { background: #0369a1; }
+  .btn-dirty { background: #b45309; border-color: #f59e0b; color: #fff; font-weight: 600; }
+  .btn-dirty:hover { background: #92400e; }
   .btn-auto { background: rgba(52,211,153,0.18); border-color: var(--ok); color: var(--ok); font-weight: 600; }
   .btn-remind { background: rgba(56,189,248,0.18); border-color: var(--accent); color: var(--accent); font-weight: 600; }
   .btn-danger { background: rgba(248,113,113,0.14); border-color: rgba(248,113,113,0.45); color: #fca5a5; }
@@ -136,7 +138,7 @@ PANEL_HTML = r"""<!doctype html>
     <div class="title-box">
       <div id="connDot" class="dot"></div>
       <div>
-        <h1>NIKKE 爆裂轴助手</h1>
+        <h1>NIKKE 爆裂轴助手 <span id="verTag" class="sub" style="font-weight:400;margin-left:6px"></span></h1>
         <div class="sub">F8 切模式 · F6 归零 · PgUp/PgDn 调轮 · F7 切预设 · End 退出</div>
       </div>
     </div>
@@ -146,6 +148,21 @@ PANEL_HTML = r"""<!doctype html>
       <button onclick="doAction('prev_round')">上一轮</button>
       <button onclick="doAction('reset_round')">归零第1轮</button>
       <button onclick="doAction('next_round')">下一轮</button>
+      <button id="checkUpdBtn" onclick="triggerCheckUpdate()">检查更新</button>
+      <button class="btn-danger" onclick="shutdownAssist()">退出助手</button>
+    </div>
+  </div>
+
+  <div id="updateBanner" class="card" style="display:none;border-color:var(--accent);background:rgba(14,116,144,0.18)">
+    <div class="row" style="justify-content:space-between;width:100%">
+      <div>
+        <b id="updTitle" style="color:#7dd3fc">发现新版本</b>
+        <div id="updNotes" class="sub" style="white-space:pre-line;margin-top:4px"></div>
+      </div>
+      <div class="row">
+        <a id="updLink" href="#" target="_blank" rel="noopener noreferrer" class="btn-primary" style="text-decoration:none;padding:6px 12px;border-radius:8px;font-size:13px">前往下载新版</a>
+        <button onclick="ignoreUpdate()">跳过此版本</button>
+      </div>
     </div>
   </div>
 
@@ -179,7 +196,7 @@ PANEL_HTML = r"""<!doctype html>
     <div class="card">
       <h2>
         <span>悬浮窗与触发参数</span>
-        <button class="btn-primary" onclick="saveConfig()">保存配置并热生效</button>
+        <button id="saveCfgBtn" class="btn-primary" onclick="saveConfig()">保存配置并热生效</button>
       </h2>
       <div class="form-grid">
         <div class="field">
@@ -234,6 +251,20 @@ PANEL_HTML = r"""<!doctype html>
           <label><span>阶段稳定防抖 (ms，0=竞速秒开)</span></label>
           <input id="settleMs" type="number" min="0" max="600" step="10" oninput="markDirty()" />
         </div>
+        <div class="field">
+          <label><span>关游戏后自动退出</span></label>
+          <select id="autoExitToggle" onchange="markDirty()">
+            <option value="true">开启（推荐）</option>
+            <option value="false">关闭</option>
+          </select>
+        </div>
+        <div class="field">
+          <label><span>启动时自动检查更新</span></label>
+          <select id="checkUpdatesToggle" onchange="markDirty()">
+            <option value="true">开启（推荐）</option>
+            <option value="false">关闭</option>
+          </select>
+        </div>
       </div>
     </div>
   </div>
@@ -257,13 +288,41 @@ PANEL_HTML = r"""<!doctype html>
 <div id="toast" class="toast">已保存并生效</div>
 
 <script>
-const CLIENT_PANEL_VERSION = "2026-12-12-v5";
+const CLIENT_PANEL_VERSION = "2026-12-12-v9";
 let state = null;
 let draftCfg = null;
 let dirty = false;
 let thumbs = {};
+let prevCheckingUpd = false;
 
-function markDirty() { dirty = true; }
+function syncSaveButton() {
+  const btn = document.getElementById('saveCfgBtn');
+  if (!btn) return;
+  if (dirty) {
+    btn.className = 'btn-dirty';
+    btn.textContent = '有未保存修改 · 点此保存生效';
+  } else {
+    btn.className = 'btn-primary';
+    btn.textContent = '保存配置并热生效';
+  }
+}
+
+function markDirty() { dirty = true; syncSaveButton(); }
+function clearDirty() { dirty = false; syncSaveButton(); }
+
+function updateAvatarElementsOnly() {
+  document.querySelectorAll('#slotsGrid .avatar[data-slot]').forEach(av => {
+    const k = av.dataset.slot;
+    av.innerHTML = '';
+    if (thumbs[k]) {
+      const img = document.createElement('img');
+      img.src = thumbs[k];
+      av.appendChild(img);
+    } else {
+      av.textContent = '#' + k;
+    }
+  });
+}
 
 function showToast(msg) {
   const el = document.getElementById('toast');
@@ -320,6 +379,7 @@ function renderSlotsAndRotations() {
 
     const av = document.createElement('div');
     av.className = 'avatar';
+    av.dataset.slot = k;
     if (thumbs[k]) {
       const img = document.createElement('img');
       img.src = thumbs[k];
@@ -448,6 +508,8 @@ function renderParamsForm() {
   document.getElementById('fallbackAvail').value = String(draftCfg.fallback_if_unavailable !== false);
   document.getElementById('beepToggle').value = String(Boolean(draftCfg.beep));
   document.getElementById('settleMs').value = draftCfg.stage_settle_ms ?? 0;
+  document.getElementById('autoExitToggle').value = String(draftCfg.auto_exit_with_game !== false);
+  document.getElementById('checkUpdatesToggle').value = String(draftCfg.check_updates !== false);
 }
 
 function collectFormIntoDraft() {
@@ -471,6 +533,8 @@ function collectFormIntoDraft() {
   draftCfg.beep = document.getElementById('beepToggle').value === 'true';
   const settleVal = parseInt(document.getElementById('settleMs').value, 10);
   draftCfg.stage_settle_ms = Number.isNaN(settleVal) ? 0 : Math.max(0, settleVal);
+  draftCfg.auto_exit_with_game = document.getElementById('autoExitToggle').value === 'true';
+  draftCfg.check_updates = document.getElementById('checkUpdatesToggle').value === 'true';
 }
 
 async function saveConfig() {
@@ -483,7 +547,7 @@ async function saveConfig() {
   });
   const data = await res.json();
   if (data.ok) {
-    dirty = false;
+    clearDirty();
     draftCfg = data.config;
     renderSlotsAndRotations();
     showToast('配置已保存并热生效');
@@ -497,9 +561,47 @@ async function doAction(action, extra = {}) {
     body: JSON.stringify({ action, ...extra }),
   });
   const data = await res.json();
-  if (action === 'select_preset') dirty = false;
+  if (action === 'select_preset') clearDirty();
+  if (action === 'reset_portraits' || action === 'select_preset') {
+    thumbs = {};
+    updateAvatarElementsOnly();
+  }
   await pollState(true);
   if (data.ok) showToast('操作成功');
+}
+
+async function shutdownAssist() {
+  try {
+    await fetch('/api/action', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'shutdown' }),
+    });
+  } catch (e) {}
+  document.getElementById('connDot').className = 'dot off';
+  showToast('助手已安全关闭');
+}
+
+async function triggerCheckUpdate() {
+  const btn = document.getElementById('checkUpdBtn');
+  if (btn) { btn.disabled = true; btn.textContent = '检查中…'; }
+  await fetch('/api/action', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action: 'check_update' }),
+  });
+  await pollState(true);
+}
+
+async function ignoreUpdate() {
+  const ver = state && state.update_info ? (state.update_info.latest_version || '') : '';
+  await fetch('/api/action', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action: 'ignore_update', version: ver }),
+  });
+  await pollState(true);
+  showToast('已跳过版本 ' + ver);
 }
 
 function onSelectPreset(id) {
@@ -563,21 +665,67 @@ function updateLiveUI(s) {
 
   const pills = document.getElementById('livePills');
   const cardsTxt = (s.live_cards || []).map(c => `[${c.key}] ${c.matched_name}${c.on_cd ? '(CD)' : ''}`).join('  ') || '无弹窗';
+  const ws = s.window_status || {};
+  let winTxt = '未检测到';
+  if (ws.found && Array.isArray(ws.rect) && ws.rect.length === 4) {
+    winTxt = `已连接 (${ws.rect[2]}x${ws.rect[3]})`;
+    if (ws.occluded) winTxt += ' (头像区被遮挡)';
+  }
+  let portraitTxt = '学习中';
+  if (s.portraits_ready && s.portraits_verified) {
+    portraitTxt = '5/5 已校验';
+  } else if (s.portraits_ready) {
+    portraitTxt = '5/5 兜底(待血条校验)';
+  }
+  const backendPill = ws.backend ? `<span class="pill">截屏: ${ws.backend} (${ws.vis_ms ?? 0}ms)</span>` : '';
   pills.innerHTML = `
+    <span class="pill">游戏窗口: ${winTxt}</span>
+    ${backendPill}
     <span class="pill">战斗: ${s.in_combat ? '局内' : '待机'}</span>
     <span class="pill">阶段: ${s.stage}</span>
-    <span class="pill">头像识别: ${s.portraits_ready ? '5/5 就绪' : '学习中'}</span>
+    <span class="pill">头像识别: ${portraitTxt}</span>
     <span class="pill">弹窗槽位: ${cardsTxt}</span>
   `;
 
   const lb = document.getElementById('logBox');
   lb.innerHTML = (s.event_log || []).map(e => `<div class="log-item"><span class="log-time">${e.time}</span><span>${e.text}</span></div>`).join('');
 
-  // Update avatar previews without wiping dirty form edits
+  // Update release banner & check button state
+  const u = s.update_info || {};
+  const vt = document.getElementById('verTag');
+  if (vt && u.current_version) vt.textContent = u.current_version;
+  const cbtn = document.getElementById('checkUpdBtn');
+  if (cbtn) {
+    cbtn.disabled = Boolean(u.checking);
+    cbtn.textContent = u.checking ? '检查中…' : '检查更新';
+  }
+  if (prevCheckingUpd && !u.checking) {
+    if (u.error) {
+      showToast('检查更新失败：' + u.error);
+    } else if (u.has_update) {
+      showToast('发现新版本 ' + u.latest_version);
+    } else if (u.checked) {
+      showToast('当前已是最新版本 ' + (u.latest_version || u.current_version || ''));
+    }
+  }
+  prevCheckingUpd = Boolean(u.checking);
+
+  const banner = document.getElementById('updateBanner');
+  if (banner) {
+    const showBanner = Boolean(u.has_update && u.latest_version && u.latest_version !== u.ignored_version);
+    banner.style.display = showBanner ? 'flex' : 'none';
+    if (showBanner) {
+      document.getElementById('updTitle').textContent = `发现新版本 ${u.latest_version}（当前 ${u.current_version || ''}）`;
+      document.getElementById('updNotes').textContent = u.notes || '点击右侧前往 GitHub Releases 下载最新绿色版压缩包。';
+      document.getElementById('updLink').href = u.release_url || 'https://github.com/sleep-with-stars/nikke-burst-assist/releases/latest';
+    }
+  }
+
+  // Update avatar previews unconditionally without disturbing dirty form inputs
   const newThumbs = s.thumbnails || {};
   if (JSON.stringify(newThumbs) !== JSON.stringify(thumbs)) {
     thumbs = newThumbs;
-    if (!dirty) renderSlotsAndRotations();
+    updateAvatarElementsOnly();
   }
 }
 
@@ -634,10 +782,16 @@ class WebPanelServer:
         cfg_path: Path,
         port: int = 18642,
         reset_portraits_cb: Optional[Callable[[], None]] = None,
+        shutdown_cb: Optional[Callable[[], None]] = None,
+        check_update_cb: Optional[Callable[[], None]] = None,
+        ignore_update_cb: Optional[Callable[[str], None]] = None,
     ):
         self.engine = engine
         self.cfg_path = cfg_path
         self.reset_portraits_cb = reset_portraits_cb
+        self.shutdown_cb = shutdown_cb
+        self.check_update_cb = check_update_cb
+        self.ignore_update_cb = ignore_update_cb
         self.server, self.port = self._bind_server(port)
         self._thread: Optional[threading.Thread] = None
 
@@ -729,6 +883,15 @@ class WebPanelServer:
                         panel_ref.engine.request_portrait_reset()
                     elif act == "reset_portraits":
                         panel_ref.engine.request_portrait_reset()
+                    elif act == "shutdown":
+                        if panel_ref.shutdown_cb is not None:
+                            panel_ref.shutdown_cb()
+                    elif act == "check_update":
+                        if panel_ref.check_update_cb is not None:
+                            panel_ref.check_update_cb()
+                    elif act == "ignore_update":
+                        if panel_ref.ignore_update_cb is not None:
+                            panel_ref.ignore_update_cb(str(data.get("version", "")))
                     else:
                         self._send_json(400, {"ok": False, "error": f"unknown action: {act}"})
                         return

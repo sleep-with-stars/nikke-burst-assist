@@ -42,6 +42,7 @@ class FrameAnalysis:
     cards: List[BurstCard] = field(default_factory=list)
     has_slide_gap: bool = False
     portraits_ready: bool = False
+    portraits_verified: bool = False
     stage_counts: Dict[str, int] = field(default_factory=dict)
 
 
@@ -67,11 +68,20 @@ class BurstVision:
         self._scaled_ring: Optional[np.ndarray] = None
         self._scaled_mask: Optional[np.ndarray] = None
 
+        self._pause_base = np.zeros((48, 50), dtype=np.uint8)
+        self._pause_base[10:38, 16:21] = 180
+        self._pause_base[10:38, 28:33] = 180
+        self._scaled_pause_key: Optional[int] = None
+        self._scaled_pause: Optional[Tuple[np.ndarray, bool]] = None
+
         self.slot_portraits: Dict[int, np.ndarray] = {}
         self._portrait_quality: Dict[int, float] = {}
         self._pb_small: Dict[int, np.ndarray] = {}
         self._pb_hist: Dict[int, Optional[np.ndarray]] = {}
         self._last_portrait_update: float = -10.0
+        self.portraits_verified: bool = False
+        self._combat_enter_ts: Optional[float] = None
+        self.portrait_revision: int = 0
         self.last_game_auto_burst_on: bool = False
 
     @staticmethod
@@ -104,6 +114,21 @@ class BurstVision:
             self._scaled_ring_key = ch
         return self._scaled_ring, self._scaled_mask
 
+    def _get_scaled_pause(self, ch: int) -> Tuple[np.ndarray, bool]:
+        if self._scaled_pause_key != ch or self._scaled_pause is None:
+            s = ch / REF_H
+            downsample_2x = ch >= 900
+            if downsample_2x:
+                tw = max(10, int(round(25 * s)))
+                th = max(10, int(round(24 * s)))
+            else:
+                tw = max(12, int(round(50 * s)))
+                th = max(12, int(round(48 * s)))
+            tmpl = cv2.resize(self._pause_base, (tw, th), interpolation=cv2.INTER_AREA)
+            self._scaled_pause = (tmpl, downsample_2x)
+            self._scaled_pause_key = ch
+        return self._scaled_pause
+
     @staticmethod
     def get_right_strip_bounds(cw: int, ch: int) -> Tuple[int, int, int, int]:
         """Return (x0, y0, w, h) covering pause pill, stage hex, bar, and all 5 burst cards."""
@@ -119,27 +144,27 @@ class BurstVision:
         self._pb_small.clear()
         self._pb_hist.clear()
         self._last_portrait_update = -10.0
+        self.portraits_verified = False
+        self._combat_enter_ts = None
+        self.portrait_revision += 1
 
-    def _detect_hp_segments(self, frame_bgr: np.ndarray, s: float) -> Optional[List[Tuple[int, int, int]]]:
-        """Locate bottom 5 HP bars to compute tight portrait x-bounds and y_hp."""
+    def _detect_hp_segments(self, frame_bgr: np.ndarray, s: float) -> Dict[int, Tuple[int, int, int]]:
+        """Locate bottom squad HP bars and map them by expected slot center."""
         ch, cw = frame_bgr.shape[:2]
         band_x0 = _clamp(int(round(cw * 0.5 - 450 * s)), 0, cw)
         band_x1 = _clamp(int(round(cw * 0.5 + 450 * s)), band_x0, cw)
-        band_y0 = _clamp(int(round(1250 * s)), 0, ch)
-        band_y1 = _clamp(int(round(1395 * s)), band_y0, ch)
-        band = frame_bgr[band_y0:band_y1, band_x0:band_x1]
-        if band.size == 0:
-            return None
+        hy0 = _clamp(int(round(1370 * s)), 0, ch)
+        hy1 = _clamp(int(round(1388 * s)), hy0, ch)
+        sub = frame_bgr[hy0:hy1, band_x0:band_x1]
+        if sub.size == 0:
+            return {}
 
-        hy0 = _clamp(int(round(1370 * s)) - band_y0, 0, band.shape[0])
-        hy1 = _clamp(int(round(1388 * s)) - band_y0, hy0, band.shape[0])
-        if hy1 <= hy0:
-            return None
-        sub = band[hy0:hy1, :]
-        wmask = (sub[:, :, 0] > 210) & (sub[:, :, 1] > 210) & (sub[:, :, 2] > 210)
-        col_mask = wmask.any(axis=0)
-        min_w = max(24, int(round(40 * s)))
-        segs: List[Tuple[int, int, int]] = []
+        wmask = (sub[:, :, 0] > 205) & (sub[:, :, 1] > 205) & (sub[:, :, 2] > 205)
+        col_mask = wmask.mean(axis=0) >= 0.25
+        min_w = max(12, int(round(35 * s)))
+        max_w = max(30, int(round(170 * s)))
+
+        runs: List[Tuple[int, int]] = []
         in_seg = False
         st = 0
         for i, val in enumerate(col_mask):
@@ -147,42 +172,95 @@ class BurstVision:
                 st = i
                 in_seg = True
             elif not val and in_seg:
-                if i - st >= min_w:
-                    segs.append((band_x0 + st, band_x0 + i, int(round(1373 * s))))
+                run_w = i - st
+                if min_w <= run_w <= max_w:
+                    runs.append((band_x0 + st, band_x0 + i))
                 in_seg = False
-        if in_seg and len(col_mask) - st >= min_w:
-            segs.append((band_x0 + st, band_x0 + len(col_mask), int(round(1373 * s))))
+        if in_seg:
+            run_w = len(col_mask) - st
+            if min_w <= run_w <= max_w:
+                runs.append((band_x0 + st, band_x0 + len(col_mask)))
 
-        if len(segs) == 5:
-            return segs
-        return None
+        cx_mid = cw * 0.5
+        exp_centers = {idx: cx_mid + 0.5 * (off0 + off1) * s for idx, (off0, off1) in enumerate(DEFAULT_BOT_X_OFFSETS, 1)}
+        max_dist = 65.0 * s
+        y_hp = int(round(1375 * s))
 
-    def update_portraits(self, frame_bgr: np.ndarray, stage: str = "IDLE", now: float = 0.0):
-        """Learn or refresh bottom 5 squad portraits and precompute half-scale + HS histograms."""
+        hp_map: Dict[int, Tuple[int, int, int]] = {}
+        best_dists: Dict[int, float] = {}
+        for sx0, sx1 in runs:
+            run_cx = 0.5 * (sx0 + sx1)
+            best_idx = None
+            best_d = max_dist + 1.0
+            for idx, exp_cx in exp_centers.items():
+                d = abs(run_cx - exp_cx)
+                if d <= max_dist and d < best_d:
+                    best_d = d
+                    best_idx = idx
+            if best_idx is not None:
+                if best_idx not in best_dists or best_d < best_dists[best_idx]:
+                    best_dists[best_idx] = best_d
+                    hp_map[best_idx] = (sx0, sx1, y_hp)
+
+        return hp_map
+
+    def update_portraits(
+        self,
+        frame_bgr: np.ndarray,
+        stage: str = "IDLE",
+        now: float = 0.0,
+        allow_update: bool = True,
+    ):
+        """Learn or refresh bottom 5 squad portraits with HP-bar verification and quality hierarchy."""
+        if not allow_update:
+            return
+
         need_any = len(self.slot_portraits) < 5
+        need_verify = not self.portraits_verified
         if not need_any:
             if stage not in ("IDLE", "FULL_BURST", "B1"):
                 return
-            if (now - self._last_portrait_update) < 0.8:
+            min_interval = 0.5 if need_verify else 0.8
+            if (now - self._last_portrait_update) < min_interval:
                 return
         self._last_portrait_update = now
 
         ch, cw = frame_bgr.shape[:2]
         s = ch / REF_H
         cx_mid = cw * 0.5
-        segs = self._detect_hp_segments(frame_bgr, s)
+        hp_map = self._detect_hp_segments(frame_bgr, s)
+        hp_count = len(hp_map)
+        combat_elapsed = 0.0 if self._combat_enter_ts is None else max(0.0, now - self._combat_enter_ts)
 
+        if hp_count < 3:
+            if self.portraits_verified:
+                if hp_count == 0:
+                    return
+            elif combat_elapsed < 1.2:
+                return
+
+        changed = False
         for idx in range(1, 6):
-            if segs is not None:
-                sx0, sx1, y_hp = segs[idx - 1]
+            if idx in hp_map:
+                sx0, sx1, _ = hp_map[idx]
                 x0 = sx0 - 8 * s
                 x1 = sx1 + 8 * s
-                raised = abs(y_hp - 1373 * s) > 15 * s
+                base_quality = 2.0
+                white_penalty = 0.15
+            elif self.portraits_verified and hp_count < 3:
+                continue
+            elif hp_count >= 3:
+                off0, off1 = DEFAULT_BOT_X_OFFSETS[idx - 1]
+                x0 = cx_mid + off0 * s
+                x1 = cx_mid + off1 * s
+                base_quality = 1.0
+                white_penalty = 0.15
             else:
                 off0, off1 = DEFAULT_BOT_X_OFFSETS[idx - 1]
                 x0 = cx_mid + off0 * s
                 x1 = cx_mid + off1 * s
-                raised = False
+                base_quality = 0.5
+                white_penalty = 0.10
 
             crop = _crop_norm(frame_bgr, x0, 1175 * s, x1, 1365 * s)
             if crop.shape[0] < 40 or crop.shape[1] < 30:
@@ -193,9 +271,7 @@ class BurstVision:
             spc_white = float(
                 ((spc_patch[:, :, 0] > 220) & (spc_patch[:, :, 1] > 220) & (spc_patch[:, :, 2] > 220)).mean()
             )
-            quality = 0.6 if raised else 1.0
-            if spc_white > 0.25:
-                quality -= 0.2
+            quality = base_quality - (white_penalty if spc_white > 0.30 else 0.0)
 
             prev_q = self._portrait_quality.get(idx, -1.0)
             if idx not in self.slot_portraits or quality >= prev_q:
@@ -212,6 +288,12 @@ class BurstVision:
                     self._pb_hist[idx] = h
                 else:
                     self._pb_hist[idx] = None
+                changed = True
+
+        if hp_count >= 3:
+            self.portraits_verified = True
+        if changed:
+            self.portrait_revision += 1
 
     def get_portrait_thumbnails_b64(self) -> Dict[str, str]:
         thumbs: Dict[str, str] = {}
@@ -342,17 +424,37 @@ class BurstVision:
         s = full_ch / REF_H
         pause_roi = _crop_norm(
             strip_bgr,
-            full_cw - 85 * s - strip_x0,
-            18 * s,
-            full_cw - 15 * s - strip_x0,
-            82 * s,
+            full_cw - 105 * s - strip_x0,
+            8 * s,
+            full_cw - 2 * s - strip_x0,
+            98 * s,
         )
         if pause_roi.size == 0:
             return False
-        p_gray = cv2.cvtColor(pause_roi, cv2.COLOR_BGR2GRAY)
-        pause_dark = float((p_gray < 45).mean())
-        pause_white = float((p_gray > 200).mean())
-        return (pause_dark > 0.30) and (pause_white < 0.35)
+        pause_tmpl, downsample_2x = self._get_scaled_pause(full_ch)
+        th, tw = pause_tmpl.shape[:2]
+        roi_src = pause_roi[::2, ::2] if downsample_2x else pause_roi
+        p_gray = cv2.cvtColor(roi_src, cv2.COLOR_BGR2GRAY)
+        if p_gray.shape[0] < th or p_gray.shape[1] < tw:
+            return False
+
+        res = cv2.matchTemplate(p_gray, pause_tmpl, cv2.TM_CCOEFF_NORMED)
+        _, max_val, _, max_loc = cv2.minMaxLoc(res)
+        if max_val < 0.65:
+            return False
+        px, py = max_loc
+        patch = p_gray[py : py + th, px : px + tw]
+        p_min = float(patch.min())
+        p_max = float(patch.max())
+        contrast = p_max - p_min
+        if contrast < 45.0:
+            return False
+        median_v = float(np.median(patch))
+        if median_v >= 115.0:
+            return False
+        dark_frac = float((patch < (p_min + 0.42 * contrast)).mean())
+        bright_frac = float((patch > (p_min + 0.50 * contrast)).mean())
+        return bool(dark_frac >= 0.55 and 0.03 <= bright_frac <= 0.38)
 
     def _analyze_right_region(
         self,
@@ -369,7 +471,12 @@ class BurstVision:
         s2 = s * s
 
         if not self._check_in_combat_strip(strip_bgr, full_cw, full_ch, strip_x0):
-            return FrameAnalysis(in_combat=False, stage="NONE", portraits_ready=portraits_ready)
+            return FrameAnalysis(
+                in_combat=False,
+                stage="NONE",
+                portraits_ready=portraits_ready,
+                portraits_verified=self.portraits_verified,
+            )
 
         # 1. Check Full Burst magenta bar FIRST
         bar_roi = _crop_norm(
@@ -397,6 +504,7 @@ class BurstVision:
                 cards=[],
                 has_slide_gap=False,
                 portraits_ready=portraits_ready,
+                portraits_verified=self.portraits_verified,
                 stage_counts={"B1": 0, "B2": 0, "B3": 0, "FB": fb_cnt},
             )
 
@@ -449,6 +557,7 @@ class BurstVision:
                 cards=[],
                 has_slide_gap=False,
                 portraits_ready=portraits_ready,
+                portraits_verified=self.portraits_verified,
                 stage_counts={"B1": hex_g, "B2": hex_y, "B3": hex_r, "FB": fb_cnt},
             )
 
@@ -541,6 +650,7 @@ class BurstVision:
             cards=cards,
             has_slide_gap=has_slide_gap,
             portraits_ready=portraits_ready,
+            portraits_verified=self.portraits_verified,
             stage_counts={"B1": hex_g, "B2": hex_y, "B3": hex_r, "FB": fb_cnt},
         )
 
@@ -550,6 +660,7 @@ class BurstVision:
         preset_slots: Dict[str, dict],
         burst_keys: Optional[Sequence[str]] = None,
         now: float = 0.0,
+        allow_portrait_update: bool = True,
     ) -> FrameAnalysis:
         ch, cw = frame_bgr.shape[:2]
         s = ch / REF_H
@@ -558,7 +669,16 @@ class BurstVision:
         strip_bgr = frame_bgr[:strip_h, strip_x0:]
 
         if not self._check_in_combat_strip(strip_bgr, cw, ch, strip_x0):
-            return FrameAnalysis(in_combat=False, stage="NONE", portraits_ready=len(self.slot_portraits) >= 5)
+            self._combat_enter_ts = None
+            return FrameAnalysis(
+                in_combat=False,
+                stage="NONE",
+                portraits_ready=len(self.slot_portraits) >= 5,
+                portraits_verified=self.portraits_verified,
+            )
+
+        if self._combat_enter_ts is None:
+            self._combat_enter_ts = now
 
         auto_roi = _crop_norm(frame_bgr, 95 * s, 18 * s, 235 * s, 76 * s)
         game_auto_burst_on = False
@@ -571,7 +691,7 @@ class BurstVision:
         self.last_game_auto_burst_on = game_auto_burst_on
 
         if len(self.slot_portraits) < 5:
-            self.update_portraits(frame_bgr, stage="IDLE", now=now)
+            self.update_portraits(frame_bgr, stage="IDLE", now=now, allow_update=allow_portrait_update)
 
         an = self._analyze_right_region(
             strip_bgr=strip_bgr,
@@ -584,8 +704,9 @@ class BurstVision:
             portraits_ready=len(self.slot_portraits) >= 5,
         )
         if an.stage in ("IDLE", "FULL_BURST", "B1"):
-            self.update_portraits(frame_bgr, stage=an.stage, now=now)
+            self.update_portraits(frame_bgr, stage=an.stage, now=now, allow_update=allow_portrait_update)
             an.portraits_ready = len(self.slot_portraits) >= 5
+            an.portraits_verified = self.portraits_verified
         return an
 
     def analyze_right_strip(

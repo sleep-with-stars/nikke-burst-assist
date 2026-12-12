@@ -35,9 +35,12 @@ NIKKE PC 爆裂轴助手 (免安装绿色版)
 3. 进入游戏或大厅后按 F10（或双击同目录 open_panel.bat）打开网页配置面板：
    - 填写 1~5 号位角色名、勾选各自爆裂阶段（B1/B2/B3）；
    - 按需点选 B1/B2/B3 循环轴顺序，点击「保存配置并热生效」。
-4. 实战使用（16:9 横屏无边框 / 全屏窗口化，默认爆裂按键 A/S/D/F/G）：
+4. 实战使用（16:9 横屏全屏 / 无边框 / 窗口化，含窗口化 2K；默认爆裂按键 A/S/D/F/G）：
    - 进入战斗后建议按 TAB 关闭游戏自带自动爆裂（可保留自动瞄准）；
    - 按 F8 在「纯提醒（默认）」和「自动按轴释放」之间切换。
+5. 自动清理与自动退出：
+   - 启动时会自动清理残留旧实例防双开；关闭游戏 5 秒后会自动保存配置并退出（可在网页端开关，或点网页顶部「退出助手」）；
+   - 有新版本发布时会在非战斗状态弹窗提醒，不会在战斗中抢焦点。
 
 【全局快捷键】
 - F8        : 切换 纯提醒 / 自动按轴释放
@@ -74,11 +77,11 @@ def main() -> int:
                 pass
 
     parser = argparse.ArgumentParser(description="Build portable Windows release package")
-    parser.add_argument("--version", default="v1.0.0", help="Release version tag (e.g. v1.0.0)")
+    parser.add_argument("--version", default="v1.0.1", help="Release version tag (e.g. v1.0.1)")
     parser.add_argument("--skip-check", action="store_true", help="Skip running built exe --check")
     args = parser.parse_args()
 
-    version = str(args.version).strip() or "v1.0.0"
+    version = str(args.version).strip() or "v1.0.1"
     repo_root = Path(__file__).resolve().parent.parent
     dist_dir = repo_root / "dist"
     build_dir = repo_root / "build"
@@ -91,6 +94,9 @@ def main() -> int:
     if zip_path.exists():
         zip_path.unlink()
     dist_dir.mkdir(parents=True, exist_ok=True)
+    build_dir.mkdir(parents=True, exist_ok=True)
+    version_file = build_dir / "version.txt"
+    version_file.write_text(version, encoding="utf-8")
 
     cmd = [
         sys.executable,
@@ -112,6 +118,8 @@ def main() -> int:
         f"{repo_root / 'assets' / 'keycap_ring.png'};assets",
         "--add-data",
         f"{repo_root / 'config.json'};.",
+        "--add-data",
+        f"{version_file};.",
         "--collect-all",
         "dxcam",
         "--collect-submodules",
@@ -172,6 +180,12 @@ def main() -> int:
 
     notes = (
         f"## NIKKE PC 爆裂轴助手 {version}（免安装绿色版）\n\n"
+        f"### 本版更新内容\n"
+        f"- 支持 16:9 横屏全屏、无边框与窗口化模式（含窗口化 2K），窗口化边缘越界自动裁剪继续走高速 `DXGI`；\n"
+        f"- 修复非战斗界面（如企业塔/菜单）误抓底栏、白衣角色被旧图锁死及新建配队头像不刷新问题；\n"
+        f"- 新增启动自动清理旧实例（防双开）、关游戏 5 秒自动退出及网页端一键「退出助手」；\n"
+        f"- 新增 GitHub Releases 自动检查更新（非战斗状态原生弹窗 + 网页端更新横幅与跳过版本）；\n"
+        f"- 精简默认预设为「皇马通用队 (2皇1马)」。\n\n"
         f"### 小白快速使用（无需安装 Python）\n"
         f"1. 下载下方附件中的 `{zip_path.name}` 并**完整解压**到单独文件夹；\n"
         f"2. 双击运行 `NIKKE-Burst-Assist.exe`，在管理员权限（UAC）弹窗点击「是」；\n"
