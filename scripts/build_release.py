@@ -77,11 +77,11 @@ def main() -> int:
                 pass
 
     parser = argparse.ArgumentParser(description="Build portable Windows release package")
-    parser.add_argument("--version", default="v1.0.1", help="Release version tag (e.g. v1.0.1)")
+    parser.add_argument("--version", default="v1.0.2", help="Release version tag (e.g. v1.0.2)")
     parser.add_argument("--skip-check", action="store_true", help="Skip running built exe --check")
     args = parser.parse_args()
 
-    version = str(args.version).strip() or "v1.0.1"
+    version = str(args.version).strip() or "v1.0.2"
     repo_root = Path(__file__).resolve().parent.parent
     dist_dir = repo_root / "dist"
     build_dir = repo_root / "build"
@@ -181,11 +181,9 @@ def main() -> int:
     notes = (
         f"## NIKKE PC 爆裂轴助手 {version}（免安装绿色版）\n\n"
         f"### 本版更新内容\n"
-        f"- 支持 16:9 横屏全屏、无边框与窗口化模式（含窗口化 2K），窗口化边缘越界自动裁剪继续走高速 `DXGI`；\n"
-        f"- 修复非战斗界面（如企业塔/菜单）误抓底栏、白衣角色被旧图锁死及新建配队头像不刷新问题；\n"
-        f"- 新增启动自动清理旧实例（防双开）、关游戏 5 秒自动退出及网页端一键「退出助手」；\n"
-        f"- 新增 GitHub Releases 自动检查更新（非战斗状态原生弹窗 + 网页端更新横幅与跳过版本）；\n"
-        f"- 精简默认预设为「皇马通用队 (2皇1马)」。\n\n"
+        f"- 修复网页配置页 700ms 轮询导致 1~5 号位 `B1/B2/B3` 勾选、改名与循环轴点击保存后弹回原样的严重 Bug，解决调整站位后实战认错爆裂位问题；\n"
+        f"- 爆裂循环轴编排新增单阶段「清空」与「清空全部」一键按钮；\n"
+        f"- 包含全部 `v1.0.1` 能力：支持 16:9 横屏全屏/无边框/窗口化（含窗口化 2K）、高速 `DXGI` 裁剪、自动清理旧实例、关游戏 5 秒自动退出及 GitHub Releases 更新弹窗。\n\n"
         f"### 小白快速使用（无需安装 Python）\n"
         f"1. 下载下方附件中的 `{zip_path.name}` 并**完整解压**到单独文件夹；\n"
         f"2. 双击运行 `NIKKE-Burst-Assist.exe`，在管理员权限（UAC）弹窗点击「是」；\n"

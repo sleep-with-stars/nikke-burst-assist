@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Optional, Tuple
 
 
-PANEL_VERSION = "2026-12-12-v9"
+PANEL_VERSION = "2026-12-12-v10"
 
 PANEL_HTML = r"""<!doctype html>
 <html lang="zh-CN">
@@ -188,7 +188,10 @@ PANEL_HTML = r"""<!doctype html>
     <div class="card">
       <h2>
         <span>爆裂循环轴编排（按轮次循环）</span>
-        <span class="sub">例：2皇1马点「皇冠、皇冠、马斯特」</span>
+        <div class="row">
+          <span class="sub">例：2皇1马点「皇冠、皇冠、马斯特」</span>
+          <button class="btn-danger" style="padding:3px 9px;font-size:12px" onclick="clearAllRotations()">清空全部</button>
+        </div>
       </h2>
       <div id="rotationsArea" style="display:flex;flex-direction:column;gap:10px"></div>
     </div>
@@ -288,10 +291,12 @@ PANEL_HTML = r"""<!doctype html>
 <div id="toast" class="toast">已保存并生效</div>
 
 <script>
-const CLIENT_PANEL_VERSION = "2026-12-12-v9";
+const CLIENT_PANEL_VERSION = "2026-12-12-v10";
 let state = null;
 let draftCfg = null;
 let dirty = false;
+let lastSyncedCfgJson = '';
+let syncGen = 0;
 let thumbs = {};
 let prevCheckingUpd = false;
 
@@ -307,7 +312,7 @@ function syncSaveButton() {
   }
 }
 
-function markDirty() { dirty = true; syncSaveButton(); }
+function markDirty() { dirty = true; syncGen++; syncSaveButton(); }
 function clearDirty() { dirty = false; syncSaveButton(); }
 
 function updateAvatarElementsOnly() {
@@ -390,8 +395,17 @@ function renderSlotsAndRotations() {
 
     const nameIn = document.createElement('input');
     nameIn.type = 'text';
+    nameIn.dataset.slot = k;
     nameIn.value = s.name || '';
-    nameIn.oninput = () => { s.name = nameIn.value; markDirty(); renderRotationsOnly(); };
+    nameIn.oninput = () => {
+      const p = getActivePreset();
+      if (!p) return;
+      p.slots = p.slots || {};
+      p.slots[k] = p.slots[k] || { name: i + '号位', stages: [] };
+      p.slots[k].name = nameIn.value;
+      markDirty();
+      renderRotationsOnly();
+    };
 
     const chk = document.createElement('div');
     chk.className = 'checks';
@@ -399,11 +413,17 @@ function renderSlotsAndRotations() {
       const lb = document.createElement('label');
       const cb = document.createElement('input');
       cb.type = 'checkbox';
+      cb.dataset.slot = k;
+      cb.dataset.stage = st;
       cb.checked = (s.stages || []).includes(st);
       cb.onchange = () => {
-        const arr = new Set(s.stages || []);
+        const p = getActivePreset();
+        if (!p) return;
+        p.slots = p.slots || {};
+        p.slots[k] = p.slots[k] || { name: i + '号位', stages: [] };
+        const arr = new Set(p.slots[k].stages || []);
         if (cb.checked) arr.add(st); else arr.delete(st);
-        s.stages = ['B1','B2','B3'].filter(x => arr.has(x));
+        p.slots[k].stages = ['B1','B2','B3'].filter(x => arr.has(x));
         markDirty();
       };
       lb.appendChild(cb);
@@ -426,6 +446,14 @@ function slotLabel(preset, val) {
   return `#${val} ${s ? s.name : val + '号位'}`;
 }
 
+function clearAllRotations() {
+  const p = getActivePreset();
+  if (!p) return;
+  p.rotations = { B1: [], B2: [], B3: [] };
+  markDirty();
+  renderRotationsOnly();
+}
+
 function renderRotationsOnly() {
   const preset = getActivePreset();
   if (!preset) return;
@@ -437,14 +465,36 @@ function renderRotationsOnly() {
     const box = document.createElement('div');
     box.className = 'rot-box';
 
+    const arr = (preset.rotations && preset.rotations[st]) || [];
+
     const head = document.createElement('div');
     head.className = 'rot-head';
-    head.innerHTML = `<span><span class="badge b-${st}">${st}</span> ${stageNames[st]}</span><span class="sub">周期 ${(preset.rotations[st]||[]).length} 轮</span>`;
+    head.innerHTML = `<span><span class="badge b-${st}">${st}</span> ${stageNames[st]}</span>`;
+    const headRight = document.createElement('div');
+    headRight.className = 'row';
+    const cycleSpan = document.createElement('span');
+    cycleSpan.className = 'sub';
+    cycleSpan.textContent = `周期 ${arr.length} 轮`;
+    const clrBtn = document.createElement('button');
+    clrBtn.className = 'btn-danger';
+    clrBtn.style.cssText = 'padding:2px 8px;font-size:11px';
+    clrBtn.textContent = '清空';
+    clrBtn.disabled = arr.length === 0;
+    clrBtn.onclick = () => {
+      const p = getActivePreset();
+      if (!p) return;
+      p.rotations = p.rotations || {};
+      p.rotations[st] = [];
+      markDirty();
+      renderRotationsOnly();
+    };
+    headRight.appendChild(cycleSpan);
+    headRight.appendChild(clrBtn);
+    head.appendChild(headRight);
     box.appendChild(head);
 
     const seqDiv = document.createElement('div');
     seqDiv.className = 'seq-list';
-    const arr = preset.rotations[st] || [];
     if (arr.length === 0) {
       seqDiv.innerHTML = '<span class="sub">空（按任意可用释放）</span>';
     } else {
@@ -455,7 +505,15 @@ function renderRotationsOnly() {
         const del = document.createElement('span');
         del.className = 'del';
         del.textContent = '×';
-        del.onclick = () => { arr.splice(idx, 1); markDirty(); renderRotationsOnly(); };
+        del.onclick = () => {
+          const p = getActivePreset();
+          if (!p) return;
+          p.rotations = p.rotations || {};
+          p.rotations[st] = p.rotations[st] || [];
+          p.rotations[st].splice(idx, 1);
+          markDirty();
+          renderRotationsOnly();
+        };
         chip.appendChild(del);
         seqDiv.appendChild(chip);
       });
@@ -469,8 +527,11 @@ function renderRotationsOnly() {
       const btn = document.createElement('button');
       btn.textContent = `+ #${i} ${s.name}`;
       btn.onclick = () => {
-        preset.rotations[st] = preset.rotations[st] || [];
-        preset.rotations[st].push(i);
+        const p = getActivePreset();
+        if (!p) return;
+        p.rotations = p.rotations || {};
+        p.rotations[st] = p.rotations[st] || [];
+        p.rotations[st].push(i);
         markDirty();
         renderRotationsOnly();
       };
@@ -478,10 +539,26 @@ function renderRotationsOnly() {
     }
     const bAny = document.createElement('button');
     bAny.textContent = '+ 任意可用';
-    bAny.onclick = () => { preset.rotations[st].push(0); markDirty(); renderRotationsOnly(); };
+    bAny.onclick = () => {
+      const p = getActivePreset();
+      if (!p) return;
+      p.rotations = p.rotations || {};
+      p.rotations[st] = p.rotations[st] || [];
+      p.rotations[st].push(0);
+      markDirty();
+      renderRotationsOnly();
+    };
     const bSkip = document.createElement('button');
     bSkip.textContent = '+ 手动跳过';
-    bSkip.onclick = () => { preset.rotations[st].push(-1); markDirty(); renderRotationsOnly(); };
+    bSkip.onclick = () => {
+      const p = getActivePreset();
+      if (!p) return;
+      p.rotations = p.rotations || {};
+      p.rotations[st] = p.rotations[st] || [];
+      p.rotations[st].push(-1);
+      markDirty();
+      renderRotationsOnly();
+    };
     addBar.appendChild(bAny);
     addBar.appendChild(bSkip);
     box.appendChild(addBar);
@@ -517,6 +594,20 @@ function collectFormIntoDraft() {
   if (preset) {
     const nm = document.getElementById('presetNameInput').value.trim();
     if (nm) preset.name = nm;
+    preset.slots = preset.slots || {};
+    for (let i = 1; i <= 5; i++) {
+      const k = String(i);
+      const nameEl = document.querySelector(`#slotsGrid input[type="text"][data-slot="${k}"]`);
+      const stages = [];
+      for (const st of ['B1', 'B2', 'B3']) {
+        const cbEl = document.querySelector(`#slotsGrid input[type="checkbox"][data-slot="${k}"][data-stage="${st}"]`);
+        if (cbEl && cbEl.checked) stages.push(st);
+      }
+      preset.slots[k] = {
+        name: nameEl ? (nameEl.value.trim() || (i + '号位')) : ((preset.slots[k] && preset.slots[k].name) || (i + '号位')),
+        stages,
+      };
+    }
   }
   draftCfg.overlay = {
     enabled: document.getElementById('ovEnabled').value === 'true',
@@ -539,6 +630,7 @@ function collectFormIntoDraft() {
 
 async function saveConfig() {
   if (!draftCfg) return;
+  syncGen++;
   collectFormIntoDraft();
   const res = await fetch('/api/config', {
     method: 'POST',
@@ -548,19 +640,24 @@ async function saveConfig() {
   const data = await res.json();
   if (data.ok) {
     clearDirty();
+    syncGen++;
     draftCfg = data.config;
+    lastSyncedCfgJson = JSON.stringify(data.config);
     renderSlotsAndRotations();
+    renderParamsForm();
     showToast('配置已保存并热生效');
   }
 }
 
 async function doAction(action, extra = {}) {
+  syncGen++;
   const res = await fetch('/api/action', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ action, ...extra }),
   });
   const data = await res.json();
+  syncGen++;
   if (action === 'select_preset') clearDirty();
   if (action === 'reset_portraits' || action === 'select_preset') {
     thumbs = {};
@@ -730,6 +827,7 @@ function updateLiveUI(s) {
 }
 
 async function pollState(forceSync = false) {
+  const myGen = syncGen;
   try {
     const res = await fetch('/api/state');
     state = await res.json();
@@ -738,15 +836,13 @@ async function pollState(forceSync = false) {
       return;
     }
     document.getElementById('connDot').className = 'dot';
-    if (!draftCfg || (!dirty && forceSync) || !dirty) {
-      const prevPreset = draftCfg ? draftCfg.active_preset_id : null;
-      const firstInit = !draftCfg;
-      draftCfg = JSON.parse(JSON.stringify(state.config));
-      if (firstInit || forceSync || prevPreset !== draftCfg.active_preset_id) {
-        thumbs = state.thumbnails || {};
-        renderSlotsAndRotations();
-        renderParamsForm();
-      }
+    const incomingJson = JSON.stringify(state.config);
+    if (myGen === syncGen && (!draftCfg || (!dirty && (forceSync || incomingJson !== lastSyncedCfgJson)))) {
+      lastSyncedCfgJson = incomingJson;
+      draftCfg = JSON.parse(incomingJson);
+      thumbs = state.thumbnails || {};
+      renderSlotsAndRotations();
+      renderParamsForm();
     }
     updateLiveUI(state);
   } catch (err) {
