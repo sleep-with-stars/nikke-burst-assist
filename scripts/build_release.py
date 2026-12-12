@@ -40,7 +40,7 @@ NIKKE PC 爆裂轴助手 (免安装绿色版)
    - 按 F8 在「纯提醒（默认）」和「自动按轴释放」之间切换。
 5. 自动清理与自动退出：
    - 启动时会自动清理残留旧实例防双开；关闭游戏 5 秒后会自动保存配置并退出（可在网页端开关，或点网页顶部「退出助手」）；
-   - 有新版本发布时会在非战斗状态弹窗提醒，不会在战斗中抢焦点。
+   - 有新版本发布时会在非战斗状态弹窗提醒，支持一键自动下载校验覆盖并重启（保留全部配队预设，配置文件独立保存于 %APPDATA%\NIKKE-Burst-Assist\config.json）。
 
 【全局快捷键】
 - F8        : 切换 纯提醒 / 自动按轴释放
@@ -49,7 +49,7 @@ NIKKE PC 爆裂轴助手 (免安装绿色版)
 - PgUp/PgDn : 手动微调上一轮 / 下一轮
 - F10       : 打开或切至最前显示本地配置网页 (http://127.0.0.1:18642)
 - F9        : 保存当前 60 帧诊断黑匣子 (debug_stall.log + debug_stall_strip.png)
-- End       : 安全退出并保存配置（config.json 保存在本目录）
+- End       : 安全退出并保存配置（绿色版配置自动保存在 %APPDATA%\NIKKE-Burst-Assist\config.json）
 
 【建议与 Bug 反馈】
 - QQ    : 2661540317
@@ -77,11 +77,11 @@ def main() -> int:
                 pass
 
     parser = argparse.ArgumentParser(description="Build portable Windows release package")
-    parser.add_argument("--version", default="v1.0.3", help="Release version tag (e.g. v1.0.3)")
+    parser.add_argument("--version", default="v1.0.4", help="Release version tag (e.g. v1.0.4)")
     parser.add_argument("--skip-check", action="store_true", help="Skip running built exe --check")
     args = parser.parse_args()
 
-    version = str(args.version).strip() or "v1.0.3"
+    version = str(args.version).strip() or "v1.0.4"
     repo_root = Path(__file__).resolve().parent.parent
     dist_dir = repo_root / "dist"
     build_dir = repo_root / "build"
@@ -143,7 +143,6 @@ def main() -> int:
     if not (out_dir / f"{APP_NAME}.exe").exists():
         raise FileNotFoundError(f"Expected built executable missing: {out_dir / (APP_NAME + '.exe')}")
 
-    shutil.copy2(repo_root / "config.json", out_dir / "config.json")
     shutil.copy2(repo_root / "LICENSE", out_dir / "LICENSE")
     (out_dir / "open_panel.bat").write_bytes(b'@echo off\r\nstart "" "http://127.0.0.1:18642"\r\n')
     (out_dir / "README.txt").write_bytes(README_TXT.replace("\r\n", "\n").replace("\n", "\r\n").encode("utf-8"))
@@ -181,9 +180,10 @@ def main() -> int:
     notes = (
         f"## NIKKE PC 爆裂轴助手 {version}（免安装绿色版）\n\n"
         f"### 本版更新内容\n"
-        f"- 修复按 `ESC` 暂停、短切屏或过场动画被误判重开归零导致乱轴的问题：基于右上角战斗倒计时 `MM:SS` 视觉指纹、活跃爆裂阶段短路与底部阵容变更检测，暂停再久（如 300s）续战均保留轮次，仅在检测到真正重开或换队新战斗时自动归零至第 1 轮；\n"
-        f"- 大幅优化性能与 CPU 占用：锁定单线程 OpenCV 并改非战斗/暂停态走 50Hz 窄条低功耗巡检（消除动态壁纸下全屏 DXGI 空转占满 CPU），键帽匹配升级 2× 向量化掩码 NCC、局内全程窄条热路径，2K 下 `B1` 识别提速约 44%（`~2.5ms/帧`）；\n"
-        f"- 悬浮窗与配置面板（`v11`）新增「暂停」保留状态提示，并保留全部 `v1.0.2` 能力。\n\n"
+        f"- **升级不再丢失配队预设**：移除压缩包外层默认 `config.json`，绿色版配置独立保存于 `%APPDATA%\\NIKKE-Burst-Assist\\config.json`，首次启动自动迁移旧文件夹内的 `config.json`，网页端同步新增「导出配置 / 导入配置」按钮；\n"
+        f"- **支持一键自动更新**：检测到新版时在弹窗或网页端点击确认即可自动下载、校验 SHA256、覆盖程序并重启（自动保留全部配队预设，下载失败自动回退手动下载页）；\n"
+        f"- 包含全部 `v1.0.3` 能力：ESC 暂停防误归零、低功耗窄条巡检与 2× 向量化键帽加速。\n\n"
+        f"> **老版本升级提示**：若当前使用的是 `v1.0.0 ~ v1.0.3`，下载本压缩包后**直接解压覆盖原文件夹**即可自动保留全部预设（从本版起以后升级均可一键自动更新或任意目录解压继承）。\n\n"
         f"### 小白快速使用（无需安装 Python）\n"
         f"1. 下载下方附件中的 `{zip_path.name}` 并**完整解压**到单独文件夹；\n"
         f"2. 双击运行 `NIKKE-Burst-Assist.exe`，在管理员权限（UAC）弹窗点击「是」；\n"

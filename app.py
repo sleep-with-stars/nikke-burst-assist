@@ -52,8 +52,11 @@ from overlay import BurstOverlayRenderer, LayeredOverlay
 from state_machine import BurstRotationEngine
 from updater import (
     UpdateManager,
+    build_self_update_bat,
     get_current_version,
     is_newer_version,
+    locate_extracted_app_root,
+    parse_sha256_sums,
     parse_version,
     summarize_release_notes,
 )
@@ -97,14 +100,35 @@ def resolve_asset_path(app_dir: Path, bundle_dir: Path, rel_path: str) -> Path:
     return bundle_dir / rel_path
 
 
-def ensure_config_file(app_dir: Path, bundle_dir: Path) -> Path:
-    """Ensure writable config.json exists next to executable by copying bundled default if missing."""
-    cfg_path = app_dir / "config.json"
-    if not cfg_path.exists():
-        bundled = bundle_dir / "config.json"
-        if bundled.exists() and bundled.resolve() != cfg_path.resolve():
-            cfg_path.write_bytes(bundled.read_bytes())
-    return cfg_path
+def ensure_config_file(
+    app_dir: Path,
+    bundle_dir: Path,
+    frozen: Optional[bool] = None,
+    appdata_root: Optional[Path] = None,
+) -> Path:
+    """Resolve config.json path. Frozen builds persist in %APPDATA% and migrate legacy local config.json."""
+    is_frozen = bool(getattr(sys, "frozen", False)) if frozen is None else bool(frozen)
+    local_cfg = app_dir / "config.json"
+    bundled = bundle_dir / "config.json"
+
+    if not is_frozen:
+        if not local_cfg.exists() and bundled.exists() and bundled.resolve() != local_cfg.resolve():
+            local_cfg.parent.mkdir(parents=True, exist_ok=True)
+            local_cfg.write_bytes(bundled.read_bytes())
+        return local_cfg
+
+    base_dir = appdata_root if appdata_root is not None else Path(
+        os.environ.get("APPDATA") or (Path.home() / "AppData" / "Roaming")
+    )
+    user_cfg = base_dir / "NIKKE-Burst-Assist" / "config.json"
+    if not user_cfg.exists():
+        user_cfg.parent.mkdir(parents=True, exist_ok=True)
+        if local_cfg.exists():
+            user_cfg.write_bytes(local_cfg.read_bytes())
+            print(f"[配置] 已保留并迁移原有预设至: {user_cfg}")
+        elif bundled.exists():
+            user_cfg.write_bytes(bundled.read_bytes())
+    return user_cfg
 
 
 def load_config(cfg_path: Path) -> Dict[str, Any]:
@@ -249,15 +273,40 @@ def run_check(app_dir: Path, bundle_dir: Optional[Path] = None) -> int:
     assert is_newer_version("dev", "v1.0.1") is False
     summary = summarize_release_notes("## 更新日志\n\n- 修复窗口化抓头像\n- 新增自动退出", max_lines=2, max_chars=13)
     assert "修复窗口化" in summary and "新增自动退出" not in summary and "#" not in summary and summary.endswith("…")
-    um_test = UpdateManager("v1.0.1")
+    um_test = UpdateManager("v1.0.1", can_self_update=True)
     um_title, um_msg = um_test.build_popup_text({
         "current_version": "v1.0.1",
         "latest_version": "v1.0.2",
         "notes": "• 测试更新",
+        "can_self_update": True,
+        "download_url": "https://example.com/nikke-burst-assist-v1.0.2-win64.zip",
     })
-    assert "v1.0.2" in um_title and "v1.0.1" in um_msg and "测试更新" in um_msg
+    assert "v1.0.2" in um_title and "v1.0.1" in um_msg and "自动下载更新并重启" in um_msg
     um_test.ignore_version("v1.0.2")
     assert um_test.get_status()["ignored_version"] == "v1.0.2"
+    assert parse_sha256_sums("deadbeef" * 8 + "  nikke-burst-assist-v1.0.4-win64.zip\n", "nikke-burst-assist-v1.0.4-win64.zip") == "deadbeef" * 8
+    import tempfile, shutil
+    tmp_upd = Path(tempfile.mkdtemp(prefix="nba_chk_"))
+    try:
+        app_d = tmp_upd / "app"
+        bun_d = tmp_upd / "bun"
+        ad_d = tmp_upd / "appdata"
+        app_d.mkdir()
+        bun_d.mkdir()
+        ad_d.mkdir()
+        (app_d / "config.json").write_text('{"mode":"auto","custom":1}', encoding="utf-8")
+        (bun_d / "config.json").write_text('{"mode":"remind"}', encoding="utf-8")
+        migrated = ensure_config_file(app_d, bun_d, frozen=True, appdata_root=ad_d)
+        assert migrated == ad_d / "NIKKE-Burst-Assist" / "config.json"
+        assert json.loads(migrated.read_text(encoding="utf-8")).get("custom") == 1
+        ext_d = tmp_upd / "ext" / "NIKKE-Burst-Assist"
+        ext_d.mkdir(parents=True)
+        (ext_d / "NIKKE-Burst-Assist.exe").write_bytes(b"MZ")
+        assert locate_extracted_app_root(tmp_upd / "ext") == ext_d
+        bat_txt = build_self_update_bat(ext_d, app_d, 12345)
+        assert "/XF config.json" in bat_txt and "robocopy" in bat_txt and "12345" in bat_txt
+    finally:
+        shutil.rmtree(tmp_upd, ignore_errors=True)
     assert is_process_alive(os.getpid()) is True
     assert is_process_alive(999999) is False
     assert os.getpid() not in find_existing_assist_pids(os.getpid())
@@ -691,7 +740,11 @@ def run_live(app_dir: Path, bundle_dir: Optional[Path] = None, open_ui: bool = F
     cfg = load_config(cfg_path)
     cur_ver = get_current_version(app_dir, b_dir)
     engine = BurstRotationEngine(cfg)
-    updater = UpdateManager(cur_ver, ignored_version=str(cfg.get("ignored_update_version", "")))
+    updater = UpdateManager(
+        cur_ver,
+        ignored_version=str(cfg.get("ignored_update_version", "")),
+        can_self_update=bool(getattr(sys, "frozen", False)),
+    )
     engine.update_release_info(updater.get_status())
     vision = BurstVision(resolve_asset_path(app_dir, b_dir, "assets/keycap_ring.png"))
     capturer = FastCapture()
@@ -701,6 +754,29 @@ def run_live(app_dir: Path, bundle_dir: Optional[Path] = None, open_ui: bool = F
     _close_existing_instances(web_port)
 
     shutdown_event = threading.Event()
+
+    def _on_self_update_error(err_msg: str, rel_url: str):
+        print(f"[自动更新失败] {err_msg}，可前往 {rel_url} 手动下载")
+        if not engine.last_analysis.in_combat and not shutdown_event.is_set():
+            ans = show_update_dialog(
+                "NIKKE 爆裂轴助手 · 自动更新失败",
+                f"下载或校验更新包失败：{err_msg}\n\n点击「是」前往 GitHub 手动下载，点「否/取消」稍后再试。",
+            )
+            if ans == IDYES:
+                open_url_in_foreground(rel_url)
+
+    def _start_self_update():
+        st_cur = updater.get_status()
+        rel_url = str(st_cur.get("release_url") or "")
+        if st_cur.get("can_self_update") and st_cur.get("download_url"):
+            updater.apply_update_async(
+                app_dir=app_dir,
+                on_status=engine.update_release_info,
+                on_ready_restart=shutdown_event.set,
+                on_error=_on_self_update_error,
+            )
+        elif rel_url:
+            open_url_in_foreground(rel_url)
 
     def _handle_update_found(status: Dict[str, Any]):
         latest = str(status.get("latest_version") or "")
@@ -721,7 +797,7 @@ def run_live(app_dir: Path, bundle_dir: Optional[Path] = None, open_ui: bool = F
             title, msg = updater.build_popup_text(status)
             choice = show_update_dialog(title, msg)
             if choice == IDYES:
-                open_url_in_foreground(rel_url)
+                _start_self_update()
             elif choice == IDCANCEL:
                 updater.ignore_version(latest)
                 engine.set_ignored_update_version(latest)
@@ -757,6 +833,7 @@ def run_live(app_dir: Path, bundle_dir: Optional[Path] = None, open_ui: bool = F
         shutdown_cb=shutdown_event.set,
         check_update_cb=_trigger_manual_update,
         ignore_update_cb=_ignore_update,
+        start_update_cb=_start_self_update,
     )
     web_srv.start()
 

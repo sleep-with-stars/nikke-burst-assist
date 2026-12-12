@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Optional, Tuple
 
 
-PANEL_VERSION = "2026-12-12-v11"
+PANEL_VERSION = "2026-12-12-v12"
 
 PANEL_HTML = r"""<!doctype html>
 <html lang="zh-CN">
@@ -158,10 +158,12 @@ PANEL_HTML = r"""<!doctype html>
       <div>
         <b id="updTitle" style="color:#7dd3fc">发现新版本</b>
         <div id="updNotes" class="sub" style="white-space:pre-line;margin-top:4px"></div>
+        <div id="updErr" class="sub" style="color:#fca5a5;margin-top:4px;display:none"></div>
       </div>
       <div class="row">
+        <button id="autoUpdBtn" class="btn-primary" style="display:none" onclick="startSelfUpdate()">一键更新并重启</button>
         <a id="updLink" href="#" target="_blank" rel="noopener noreferrer" class="btn-primary" style="text-decoration:none;padding:6px 12px;border-radius:8px;font-size:13px">前往下载新版</a>
-        <button onclick="ignoreUpdate()">跳过此版本</button>
+        <button id="ignoreUpdBtn" onclick="ignoreUpdate()">跳过此版本</button>
       </div>
     </div>
   </div>
@@ -175,6 +177,9 @@ PANEL_HTML = r"""<!doctype html>
         <button onclick="newPreset()">新建</button>
         <button onclick="duplicatePreset()">复制</button>
         <button class="btn-danger" onclick="deletePreset()">删除</button>
+        <button onclick="exportConfigFile()" title="导出当前配置与全部配队预设">导出配置</button>
+        <button onclick="document.getElementById('importCfgFile').click()" title="从旧版 config.json 导入配队预设">导入配置</button>
+        <input id="importCfgFile" type="file" accept=".json,application/json" style="display:none" onchange="importConfigFile(this)" />
       </div>
     </h2>
     <div class="slots" id="slotsGrid"></div>
@@ -291,7 +296,7 @@ PANEL_HTML = r"""<!doctype html>
 <div id="toast" class="toast">已保存并生效</div>
 
 <script>
-const CLIENT_PANEL_VERSION = "2026-12-12-v11";
+const CLIENT_PANEL_VERSION = "2026-12-12-v12";
 let state = null;
 let draftCfg = null;
 let dirty = false;
@@ -701,6 +706,62 @@ async function ignoreUpdate() {
   showToast('已跳过版本 ' + ver);
 }
 
+async function startSelfUpdate() {
+  const btn = document.getElementById('autoUpdBtn');
+  if (btn) { btn.disabled = true; btn.textContent = '准备下载...'; }
+  await fetch('/api/action', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action: 'start_update' }),
+  });
+  await pollState(true);
+}
+
+function exportConfigFile() {
+  if (!draftCfg) return;
+  collectFormIntoDraft();
+  const blob = new Blob([JSON.stringify(draftCfg, null, 2)], { type: 'application/json;charset=utf-8' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = 'config.json';
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1500);
+  showToast('已导出 config.json');
+}
+
+async function importConfigFile(inputEl) {
+  const file = inputEl && inputEl.files && inputEl.files[0];
+  if (!file) return;
+  try {
+    const txt = await file.text();
+    const parsed = JSON.parse(txt);
+    if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.presets)) {
+      showToast('无效的 config.json（缺少 presets）');
+      return;
+    }
+    syncGen++;
+    const res = await fetch('/api/config', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(parsed),
+    });
+    const data = await res.json();
+    if (data.ok) {
+      clearDirty();
+      syncGen++;
+      draftCfg = data.config;
+      lastSyncedCfgJson = JSON.stringify(data.config);
+      renderSlotsAndRotations();
+      renderParamsForm();
+      showToast('已导入配置并热生效');
+    }
+  } catch (e) {
+    showToast('导入失败：JSON 格式错误');
+  } finally {
+    inputEl.value = '';
+  }
+}
+
 function onSelectPreset(id) {
   doAction('select_preset', { preset_id: id });
 }
@@ -813,8 +874,34 @@ function updateLiveUI(s) {
     banner.style.display = showBanner ? 'flex' : 'none';
     if (showBanner) {
       document.getElementById('updTitle').textContent = `发现新版本 ${u.latest_version}（当前 ${u.current_version || ''}）`;
-      document.getElementById('updNotes').textContent = u.notes || '点击右侧前往 GitHub Releases 下载最新绿色版压缩包。';
-      document.getElementById('updLink').href = u.release_url || 'https://github.com/sleep-with-stars/nikke-burst-assist/releases/latest';
+      document.getElementById('updNotes').textContent = u.notes || '点击右侧一键更新，或前往 GitHub Releases 手动下载新版。';
+      const linkEl = document.getElementById('updLink');
+      linkEl.href = u.release_url || 'https://github.com/sleep-with-stars/nikke-burst-assist/releases/latest';
+      const autoBtn = document.getElementById('autoUpdBtn');
+      const ignBtn = document.getElementById('ignoreUpdBtn');
+      const errEl = document.getElementById('updErr');
+      const canAuto = Boolean(u.can_self_update && u.download_url);
+      if (autoBtn) {
+        autoBtn.style.display = canAuto ? 'inline-block' : 'none';
+        autoBtn.disabled = Boolean(u.updating);
+        autoBtn.textContent = u.updating ? (u.update_stage || `更新中 ${u.update_progress || 0}%`) : '一键更新并重启';
+      }
+      if (linkEl) {
+        linkEl.textContent = canAuto ? '手动下载' : '前往下载新版';
+        linkEl.className = canAuto ? '' : 'btn-primary';
+        linkEl.style.cssText = canAuto
+          ? 'text-decoration:none;padding:6px 12px;border-radius:8px;font-size:13px;background:var(--card2);border:1px solid var(--border);color:var(--text)'
+          : 'text-decoration:none;padding:6px 12px;border-radius:8px;font-size:13px';
+      }
+      if (ignBtn) ignBtn.disabled = Boolean(u.updating);
+      if (errEl) {
+        if (u.update_error) {
+          errEl.style.display = 'block';
+          errEl.textContent = '自动更新失败：' + u.update_error + '（可点右侧手动下载）';
+        } else {
+          errEl.style.display = 'none';
+        }
+      }
     }
   }
 
@@ -881,6 +968,7 @@ class WebPanelServer:
         shutdown_cb: Optional[Callable[[], None]] = None,
         check_update_cb: Optional[Callable[[], None]] = None,
         ignore_update_cb: Optional[Callable[[str], None]] = None,
+        start_update_cb: Optional[Callable[[], None]] = None,
     ):
         self.engine = engine
         self.cfg_path = cfg_path
@@ -888,6 +976,7 @@ class WebPanelServer:
         self.shutdown_cb = shutdown_cb
         self.check_update_cb = check_update_cb
         self.ignore_update_cb = ignore_update_cb
+        self.start_update_cb = start_update_cb
         self.server, self.port = self._bind_server(port)
         self._thread: Optional[threading.Thread] = None
 
@@ -988,6 +1077,9 @@ class WebPanelServer:
                     elif act == "ignore_update":
                         if panel_ref.ignore_update_cb is not None:
                             panel_ref.ignore_update_cb(str(data.get("version", "")))
+                    elif act == "start_update":
+                        if panel_ref.start_update_cb is not None:
+                            panel_ref.start_update_cb()
                     else:
                         self._send_json(400, {"ok": False, "error": f"unknown action: {act}"})
                         return
