@@ -25,6 +25,9 @@ KEYEVENTF_KEYUP = 0x0002
 SRCCOPY = 0x00CC0020
 DIB_RGB_COLORS = 0
 
+VK_SHIFT = 0x10
+VK_CONTROL = 0x11
+VK_MENU = 0x12   # Alt
 VK_PRIOR = 0x21  # PageUp
 VK_NEXT = 0x22   # PageDown
 VK_END = 0x23
@@ -861,18 +864,46 @@ def send_key_tap(key_name: str, hold_ms: int = 45) -> Dict[str, Any]:
 
 
 class HotkeyPoller:
-    """Rising-edge poller over Win32 GetAsyncKeyState."""
+    """Rising-edge poller over Win32 GetAsyncKeyState with debounce and modifier filtering."""
 
-    def __init__(self, vk_map: Dict[str, int]):
+    def __init__(
+        self,
+        vk_map: Dict[str, int],
+        debounce_s: float = 0.15,
+        per_key_debounce: Optional[Dict[str, float]] = None,
+        ignore_modifiers: bool = True,
+        key_state_fn: Optional[Any] = None,
+        clock_fn: Optional[Any] = None,
+    ):
         self.vk_map = dict(vk_map)
-        self.prev = {name: bool(user32.GetAsyncKeyState(vk) & 0x8000) for name, vk in self.vk_map.items()}
+        self.debounce_s = max(0.0, float(debounce_s))
+        self.per_key_debounce = {k: max(0.0, float(v)) for k, v in (per_key_debounce or {}).items()}
+        self.ignore_modifiers = bool(ignore_modifiers)
+        self._key_state_fn = key_state_fn if key_state_fn is not None else user32.GetAsyncKeyState
+        self._clock_fn = clock_fn if clock_fn is not None else time.perf_counter
+        self.prev = {name: bool(self._key_state_fn(vk) & 0x8000) for name, vk in self.vk_map.items()}
+        self.last_fire: Dict[str, float] = {}
+
+    def _modifiers_down(self) -> bool:
+        if not self.ignore_modifiers:
+            return False
+        return any(bool(self._key_state_fn(vk) & 0x8000) for vk in (VK_CONTROL, VK_MENU, VK_SHIFT))
 
     def poll(self) -> Dict[str, bool]:
+        now = float(self._clock_fn())
+        mod_down = self._modifiers_down()
         edges: Dict[str, bool] = {}
         for name, vk in self.vk_map.items():
-            down = bool(user32.GetAsyncKeyState(vk) & 0x8000)
-            edges[name] = down and not self.prev[name]
+            down = bool(self._key_state_fn(vk) & 0x8000)
+            rising = down and not self.prev[name]
             self.prev[name] = down
+            if rising and not mod_down:
+                cd = self.per_key_debounce.get(name, self.debounce_s)
+                if (now - self.last_fire.get(name, -1e9)) >= cd:
+                    edges[name] = True
+                    self.last_fire[name] = now
+                    continue
+            edges[name] = False
         return edges
 
 

@@ -77,11 +77,11 @@ def main() -> int:
                 pass
 
     parser = argparse.ArgumentParser(description="Build portable Windows release package")
-    parser.add_argument("--version", default="v1.0.4", help="Release version tag (e.g. v1.0.4)")
+    parser.add_argument("--version", default="v1.0.5", help="Release version tag (e.g. v1.0.5)")
     parser.add_argument("--skip-check", action="store_true", help="Skip running built exe --check")
     args = parser.parse_args()
 
-    version = str(args.version).strip() or "v1.0.4"
+    version = str(args.version).strip() or "v1.0.5"
     repo_root = Path(__file__).resolve().parent.parent
     dist_dir = repo_root / "dist"
     build_dir = repo_root / "build"

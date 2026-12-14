@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Optional, Tuple
 
 
-PANEL_VERSION = "2026-12-12-v12"
+PANEL_VERSION = "2026-12-13-v13"
 
 PANEL_HTML = r"""<!doctype html>
 <html lang="zh-CN">
@@ -296,7 +296,7 @@ PANEL_HTML = r"""<!doctype html>
 <div id="toast" class="toast">已保存并生效</div>
 
 <script>
-const CLIENT_PANEL_VERSION = "2026-12-12-v12";
+const CLIENT_PANEL_VERSION = "2026-12-13-v13";
 let state = null;
 let draftCfg = null;
 let dirty = false;
@@ -637,10 +637,12 @@ async function saveConfig() {
   if (!draftCfg) return;
   syncGen++;
   collectFormIntoDraft();
+  const payload = JSON.parse(JSON.stringify(draftCfg));
+  delete payload.mode;
   const res = await fetch('/api/config', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(draftCfg),
+    body: JSON.stringify(payload),
   });
   const data = await res.json();
   if (data.ok) {
@@ -655,6 +657,9 @@ async function saveConfig() {
 }
 
 async function doAction(action, extra = {}) {
+  if (document.activeElement && typeof document.activeElement.blur === 'function') {
+    document.activeElement.blur();
+  }
   syncGen++;
   const res = await fetch('/api/action', {
     method: 'POST',
@@ -740,10 +745,12 @@ async function importConfigFile(inputEl) {
       return;
     }
     syncGen++;
+    const importPayload = JSON.parse(JSON.stringify(parsed));
+    delete importPayload.mode;
     const res = await fetch('/api/config', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(parsed),
+      body: JSON.stringify(importPayload),
     });
     const data = await res.json();
     if (data.ok) {
@@ -930,6 +937,8 @@ async function pollState(forceSync = false) {
       thumbs = state.thumbnails || {};
       renderSlotsAndRotations();
       renderParamsForm();
+    } else if (draftCfg && state.mode) {
+      draftCfg.mode = state.mode;
     }
     updateLiveUI(state);
   } catch (err) {
@@ -1041,7 +1050,7 @@ class WebPanelServer:
                     return
 
                 if path == "/api/config":
-                    updated = panel_ref.engine.apply_config(data)
+                    updated = panel_ref.engine.apply_config(data, allow_mode_change=False)
                     save_config_atomic(panel_ref.cfg_path, updated)
                     if panel_ref.reset_portraits_cb and panel_ref.engine.consume_portrait_reset():
                         panel_ref.reset_portraits_cb()
@@ -1051,10 +1060,10 @@ class WebPanelServer:
                 if path == "/api/action":
                     act = str(data.get("action", ""))
                     if act == "toggle_mode":
-                        panel_ref.engine.toggle_mode()
+                        panel_ref.engine.toggle_mode(source="面板")
                         save_config_atomic(panel_ref.cfg_path, panel_ref.engine.get_snapshot()["config"])
                     elif act == "set_mode":
-                        panel_ref.engine.set_mode(str(data.get("mode", "remind")))
+                        panel_ref.engine.set_mode(str(data.get("mode", "remind")), source="面板")
                         save_config_atomic(panel_ref.cfg_path, panel_ref.engine.get_snapshot()["config"])
                     elif act == "next_round":
                         panel_ref.engine.adjust_round(1)

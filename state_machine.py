@@ -298,6 +298,8 @@ class BurstRotationEngine:
                 self._target_was_cd = False
                 self._slow_retry_logged = False
                 self._empty_since = None
+                self.fb_enter_ts = None
+                self.fb_exit_ts = None
                 self.last_block_reason = "not_combat"
 
                 if self.non_combat_since is None:
@@ -393,11 +395,15 @@ class BurstRotationEngine:
             else:
                 self.fb_enter_ts = None
                 if self.in_full_burst_latched:
-                    if self.fb_exit_ts is None:
-                        self.fb_exit_ts = now
-                    if (now - self.fb_exit_ts) >= 0.40:
+                    if analysis.stage in STAGES:
                         self.in_full_burst_latched = False
                         self.fb_exit_ts = None
+                    else:
+                        if self.fb_exit_ts is None:
+                            self.fb_exit_ts = now
+                        if (now - self.fb_exit_ts) >= 4.0:
+                            self.in_full_burst_latched = False
+                            self.fb_exit_ts = None
 
             # Stage transitions
             if analysis.stage != self.stage:
@@ -599,14 +605,17 @@ class BurstRotationEngine:
                 "thumbnails": dict(self._thumbnails),
             }
 
-    def apply_config(self, new_cfg: Dict[str, Any]) -> Dict[str, Any]:
+    def apply_config(self, new_cfg: Dict[str, Any], allow_mode_change: bool = False) -> Dict[str, Any]:
         with self._lock:
             old_preset_id = self.config.get("active_preset_id")
             merged = copy.deepcopy(self.config)
             merged.update(new_cfg)
-            mode = str(merged.get("mode", self.mode))
-            if mode not in ("remind", "auto"):
-                mode = "remind"
+            if allow_mode_change and "mode" in new_cfg:
+                mode = str(merged.get("mode", self.mode))
+                if mode not in ("remind", "auto"):
+                    mode = "remind"
+            else:
+                mode = self.mode if self.mode in ("remind", "auto") else "remind"
             merged["mode"] = mode
             self.config = merged
             self.mode = mode
@@ -619,18 +628,19 @@ class BurstRotationEngine:
                 self._log("config", "配置已更新并热生效")
             return copy.deepcopy(self.config)
 
-    def set_mode(self, mode: str) -> str:
+    def set_mode(self, mode: str, source: str = "") -> str:
         with self._lock:
             m = "auto" if mode == "auto" else "remind"
             self.mode = m
             self.config["mode"] = m
             self.stage_locked = False
-            self._log("mode", "切换为：自动按轴释放" if m == "auto" else "切换为：纯侧边提醒")
+            src_tag = f" ({source})" if source else ""
+            self._log("mode", ("切换为：自动按轴释放" if m == "auto" else "切换为：纯侧边提醒") + src_tag)
             return m
 
-    def toggle_mode(self) -> str:
+    def toggle_mode(self, source: str = "") -> str:
         with self._lock:
-            return self.set_mode("remind" if self.mode == "auto" else "auto")
+            return self.set_mode("remind" if self.mode == "auto" else "auto", source=source)
 
     def adjust_round(self, delta: int) -> int:
         with self._lock:

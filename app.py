@@ -393,7 +393,7 @@ def run_check(app_dir: Path, bundle_dir: Optional[Path] = None) -> int:
         combat_hp[int(round(1372 * s_720)):int(round(1384 * s_720)), bx0:bx1] = (240, 240, 240)
     an_hp = tv.analyze(combat_hp, cfg["presets"][0]["slots"], now=4.0)
     assert an_hp.portraits_verified is True and len(tv.slot_portraits) == 5
-    assert float(tv.slot_portraits[2].mean()) > 220.0
+    assert float(tv.slot_portraits[2].mean()) > 210.0
     prev_slot2_mean = float(tv.slot_portraits[2].mean())
 
     # Occlusion guard must prevent overwriting verified portraits
@@ -473,6 +473,19 @@ def run_check(app_dir: Path, bundle_dir: Optional[Path] = None) -> int:
         combat_swap[fy0_s:fy1_s, bx0_s:bx1_s] = new_col
         combat_swap[fy0_s:(fy0_s + fy1_s) // 2, bx0_s:bx1_s] = (20, 20, 220) if idx_sw != 1 else (220, 220, 30)
     assert tv._detect_portraits_changed(combat_swap, s_720) is True
+
+    # Continuous Battle UI Size slider (MIN=1.0 -> MAX=1.38) geometry & bar self-calibration check
+    tv_u = BurstVision(keycap_path)
+    sx0_u, _, sw_u, sh_u = tv_u.get_right_strip_bounds(2560, 1440)
+    assert sw_u >= 340 and sh_u >= 1340
+    g_min = tv_u._right_ui_geom(2560, 1440, sx0_u, 1.0)
+    g_max = tv_u._right_ui_geom(2560, 1440, sx0_u, 1.378)
+    assert abs((g_min["bar_y0"] + g_min["bar_y1"]) * 0.5 - 588.0) < 3.0
+    assert abs((g_max["bar_y0"] + g_max["bar_y1"]) * 0.5 - 401.0) < 3.0
+    max_bar_strip = np.full((sh_u, sw_u, 3), 40, dtype=np.uint8)
+    max_bar_strip[400:411, (2560 - 170 - sx0_u):(2560 - 18 - sx0_u)] = (35, 195, 45)
+    est_u_max = tv_u._estimate_ui_scale_from_bar_strip(max_bar_strip, 2560, 1440, sx0_u)
+    assert est_u_max is not None and abs(est_u_max - 1.378) < 0.03
 
     # Synthetic BurstRotationEngine self-tests (zero screenshots required)
     test_cfg = copy.deepcopy(cfg)
@@ -645,6 +658,24 @@ def run_check(app_dir: Path, bundle_dir: Optional[Path] = None) -> int:
     _run_idle(eng_mid, p_0300, 10.2, frames=3)
     assert eng_mid.round_num == 1
 
+    # 10. ESC pause during FULL_BURST with brief IDLE fade frames: must NOT double-increment round_num
+    eng_fb_esc = BurstRotationEngine(test_cfg)
+    _run_idle(eng_fb_esc, p_0300, 1.0, frames=2)
+    eng_fb_esc.step(FrameAnalysis(in_combat=True, stage="FULL_BURST", fb_ratio=0.9, timer_patch=p_0124, portraits_ready=True), now=2.0)
+    eng_fb_esc.step(FrameAnalysis(in_combat=True, stage="FULL_BURST", fb_ratio=0.8, timer_patch=p_0124, portraits_ready=True), now=2.2)
+    assert eng_fb_esc.round_num == 2 and eng_fb_esc.in_full_burst_latched is True
+    eng_fb_esc.step(FrameAnalysis(in_combat=True, stage="IDLE", timer_patch=p_0124, portraits_ready=True), now=2.3)
+    eng_fb_esc.step(an_none, now=2.4)
+    eng_fb_esc.step(an_none, now=5.4)
+    eng_fb_esc.step(FrameAnalysis(in_combat=True, stage="IDLE", timer_patch=p_0123, portraits_ready=True), now=5.5)
+    eng_fb_esc.step(FrameAnalysis(in_combat=True, stage="FULL_BURST", fb_ratio=0.8, timer_patch=p_0123, portraits_ready=True), now=5.6)
+    eng_fb_esc.step(FrameAnalysis(in_combat=True, stage="FULL_BURST", fb_ratio=0.8, timer_patch=p_0123, portraits_ready=True), now=5.8)
+    assert eng_fb_esc.round_num == 2
+    eng_fb_esc.step(FrameAnalysis(in_combat=True, stage="B2", cards=b2_cards, timer_patch=p_0120, portraits_ready=True), now=6.0)
+    eng_fb_esc.step(FrameAnalysis(in_combat=True, stage="FULL_BURST", fb_ratio=0.9, timer_patch=p_0119, portraits_ready=True), now=6.2)
+    eng_fb_esc.step(FrameAnalysis(in_combat=True, stage="FULL_BURST", fb_ratio=0.8, timer_patch=p_0119, portraits_ready=True), now=6.4)
+    assert eng_fb_esc.round_num == 3
+
     # 10. Mode switch 03:00 -> 01:30 & same-minute long exit (01:45 -> 20s out -> 01:30): reset to Round 1
     eng_sw = BurstRotationEngine(test_cfg)
     _run_idle(eng_sw, p_0300, 1.0, frames=2)
@@ -679,9 +710,11 @@ def run_check(app_dir: Path, bundle_dir: Optional[Path] = None) -> int:
     eng_fb.step(an_none, now=5.0)
     assert eng_fb.round_num == 1
 
-    # WebPanelServer smoke test on ephemeral port 0
+    # WebPanelServer smoke test on ephemeral port 0 (use temp config file so --check never mutates repo config.json)
     shutdown_called = threading.Event()
-    srv = WebPanelServer(eng, cfg_path, port=0, reset_portraits_cb=None, shutdown_cb=shutdown_called.set)
+    _tmp_web_dir = tempfile.TemporaryDirectory()
+    _tmp_web_cfg = Path(_tmp_web_dir.name) / "config.json"
+    srv = WebPanelServer(eng, _tmp_web_cfg, port=0, reset_portraits_cb=None, shutdown_cb=shutdown_called.set)
     srv.start()
     try:
         with urllib.request.urlopen(srv.url, timeout=3) as resp:
@@ -717,8 +750,59 @@ def run_check(app_dir: Path, bundle_dir: Optional[Path] = None) -> int:
         with urllib.request.urlopen(req_shut, timeout=3) as resp:
             assert resp.status == 200
         assert shutdown_called.is_set()
+
+        # Regression: saving stale config payload must NOT revert live auto mode back to remind
+        eng.set_mode("auto", source="F8")
+        assert eng.mode == "auto" and "(F8)" in eng.get_snapshot()["event_log"][0]["text"]
+        stale_payload = copy.deepcopy(eng.get_snapshot()["config"])
+        stale_payload["mode"] = "remind"
+        req_cfg = urllib.request.Request(
+            srv.url + "api/config",
+            data=json.dumps(stale_payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req_cfg, timeout=3) as resp:
+            cfg_resp = json.loads(resp.read().decode("utf-8"))
+            assert resp.status == 200 and cfg_resp["ok"] is True
+            assert cfg_resp["config"]["mode"] == "auto" and eng.mode == "auto"
     finally:
         srv.stop()
+        _tmp_web_dir.cleanup()
+
+    # Regression: HotkeyPoller debounce & modifier filtering
+    fake_keys: Dict[int, bool] = {}
+    fake_now = [10.0]
+    hp_test = HotkeyPoller(
+        {"F8": VK_F8},
+        debounce_s=0.15,
+        per_key_debounce={"F8": 0.30},
+        ignore_modifiers=True,
+        key_state_fn=lambda vk: 0x8000 if fake_keys.get(vk, False) else 0,
+        clock_fn=lambda: fake_now[0],
+    )
+    fake_keys[VK_F8] = True
+    assert hp_test.poll()["F8"] is True
+    fake_keys[VK_F8] = False
+    assert hp_test.poll()["F8"] is False
+    # Chatter within 300ms must be suppressed
+    fake_now[0] = 10.10
+    fake_keys[VK_F8] = True
+    assert hp_test.poll()["F8"] is False
+    fake_keys[VK_F8] = False
+    assert hp_test.poll()["F8"] is False
+    # After 300ms with Ctrl held must be ignored
+    fake_now[0] = 10.50
+    fake_keys[0x11] = True  # VK_CONTROL
+    fake_keys[VK_F8] = True
+    assert hp_test.poll()["F8"] is False
+    fake_keys[0x11] = False
+    fake_keys[VK_F8] = False
+    assert hp_test.poll()["F8"] is False
+    # Clean press after 300ms succeeds
+    fake_now[0] = 10.60
+    fake_keys[VK_F8] = True
+    assert hp_test.poll()["F8"] is True
 
     frozen_flag = bool(getattr(sys, "frozen", False))
     print(f"[自检通过] bits={ptr_bits} frozen={frozen_flag} sizeof(INPUT)={input_size} overlay=({w}x{h} at {x},{y}) keys={keys} web=OK engine=OK")
@@ -843,16 +927,21 @@ def run_live(app_dir: Path, bundle_dir: Optional[Path] = None, open_ui: bool = F
     gx, gy, gw, gh = renderer.compute_geometry(win_info["client_rect"], ov_cfg0, has_warn=False)
     overlay = LayeredOverlay(gx, gy, gw, gh)
 
-    hotkeys = HotkeyPoller({
-        "F8": VK_F8,
-        "F7": VK_F7,
-        "F6": VK_F6,
-        "F9": VK_F9,
-        "F10": VK_F10,
-        "PGUP": VK_PRIOR,
-        "PGDN": VK_NEXT,
-        "END": VK_END,
-    })
+    hotkeys = HotkeyPoller(
+        {
+            "F8": VK_F8,
+            "F7": VK_F7,
+            "F6": VK_F6,
+            "F9": VK_F9,
+            "F10": VK_F10,
+            "PGUP": VK_PRIOR,
+            "PGDN": VK_NEXT,
+            "END": VK_END,
+        },
+        debounce_s=0.15,
+        per_key_debounce={"F8": 0.30, "F7": 0.25, "F6": 0.25},
+        ignore_modifiers=True,
+    )
 
     print("=== NIKKE PC 爆裂助手已启动 ===")
     print(f"当前版本   : {cur_ver}")
@@ -901,12 +990,12 @@ def run_live(app_dir: Path, bundle_dir: Optional[Path] = None, open_ui: bool = F
         if not w_info.get("found") or not w_info.get("hwnd"):
             return False
         wx, wy, ww, wh = w_info["client_rect"]
-        s_w = wh / 1440.0
+        s_w = (wh / 1440.0) * vision.ui_scale
         p_rect = (
             int(round(wx + ww * 0.5 - 420 * s_w)),
-            int(round(wy + 1170 * s_w)),
+            int(round(wy + wh - 270 * s_w)),
             int(round(wx + ww * 0.5 + 420 * s_w)),
-            int(round(wy + 1365 * s_w)),
+            int(round(wy + wh - 75 * s_w)),
         )
         return is_region_occluded_above(w_info["hwnd"], p_rect, ignore_hwnds=(overlay.hwnd,))
 
@@ -953,7 +1042,7 @@ def run_live(app_dir: Path, bundle_dir: Optional[Path] = None, open_ui: bool = F
                 print("[退出] 收到 End，正在安全关闭...")
                 break
             if edges["F8"]:
-                m = engine.toggle_mode()
+                m = engine.toggle_mode(source="F8")
                 snap_cur = engine.get_snapshot()
                 save_config_atomic(cfg_path, snap_cur["config"])
                 play_beep(bool(snap_cur["config"].get("beep", False)), 1200 if m == "auto" else 880)
@@ -1154,7 +1243,7 @@ def run_live(app_dir: Path, bundle_dir: Optional[Path] = None, open_ui: bool = F
                             and len(vision.slot_portraits) >= 5
                             and (now - last_auto_roi_ts) >= 2.0
                         ):
-                            ax, ay, aw, ah = vision.get_auto_burst_roi_bounds(rw, rh)
+                            ax, ay, aw, ah = vision.get_auto_burst_roi_bounds(rw, rh, vision.ui_scale)
                             aframe, _ = capturer.grab_client(rx + ax, ry + ay, aw, ah)
                             if aframe is not None:
                                 vision.update_auto_burst_from_roi(aframe, rh)

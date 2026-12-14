@@ -8,6 +8,10 @@ import cv2
 import numpy as np
 
 REF_H = 1440.0
+UI_SCALE_MIN = 0.95
+UI_SCALE_MAX = 1.45
+_UI_SCALE_PROBES = (1.00, 1.13, 1.26, 1.38)
+_RIGHT_UI_ANCHOR_Y = 1083.0  # Invariant 1440p y-anchor for right-side burst UI scaling
 
 # Default bottom 5 portrait x-bounds relative to client center cx = cw / 2 at 1440p height
 DEFAULT_BOT_X_OFFSETS: List[Tuple[int, int]] = [
@@ -149,18 +153,19 @@ class BurstVision:
 
     def __init__(self, keycap_ring_path: Path):
         self.keycap_base, self.keycap_mask_base = self._load_keycap_ring(keycap_ring_path)
+        self.ui_scale: float = 1.0
+        self._last_scale_scan_ts: float = -10.0
+
         self._scaled_ring_key: Optional[int] = None
         self._scaled_ring: Optional[np.ndarray] = None
         self._scaled_mask: Optional[np.ndarray] = None
-        self._ring_ncc_key: Optional[int] = None
-        self._ring_ncc_data: Optional[Tuple[int, int, np.ndarray, np.ndarray, np.ndarray, bool]] = None
+        self._ring_ncc_cache: Dict[int, Tuple[int, int, np.ndarray, np.ndarray, np.ndarray, bool]] = {}
         self._ring_flat_cache: Dict[Tuple[int, int, int], np.ndarray] = {}
 
         self._pause_base = np.zeros((48, 50), dtype=np.uint8)
         self._pause_base[10:38, 16:21] = 180
         self._pause_base[10:38, 28:33] = 180
-        self._scaled_pause_key: Optional[int] = None
-        self._scaled_pause: Optional[Tuple[np.ndarray, bool]] = None
+        self._scaled_pause_cache: Dict[int, Tuple[np.ndarray, bool]] = {}
 
         self.slot_portraits: Dict[int, np.ndarray] = {}
         self._portrait_quality: Dict[int, float] = {}
@@ -209,8 +214,12 @@ class BurstVision:
         return self._scaled_ring, self._scaled_mask
 
     def _get_keycap_ncc(self, ch: int) -> Tuple[int, int, np.ndarray, np.ndarray, np.ndarray, bool]:
-        if self._ring_ncc_key != ch or self._ring_ncc_data is None:
-            ds2 = ch >= 900
+        cached = self._ring_ncc_cache.get(ch)
+        if cached is None:
+            if len(self._ring_ncc_cache) >= 16:
+                self._ring_ncc_cache.clear()
+                self._ring_flat_cache.clear()
+            ds2 = ch >= 1050
             scale = (0.5 if ds2 else 1.0) * (ch / REF_H)
             min_sz = 10 if ds2 else 14
             tw = max(min_sz, int(round(self.keycap_base.shape[1] * scale)))
@@ -225,10 +234,9 @@ class BurstVision:
             else:
                 tm_unit = np.zeros((0,), dtype=np.float32)
             my, mx = np.nonzero(mask_b)
-            self._ring_ncc_data = (th, tw, my, mx, tm_unit, ds2)
-            self._ring_ncc_key = ch
-            self._ring_flat_cache.clear()
-        return self._ring_ncc_data
+            cached = (th, tw, my, mx, tm_unit, ds2)
+            self._ring_ncc_cache[ch] = cached
+        return cached
 
     def _match_keycap_fast(self, kroi_bgr: np.ndarray, ch: int) -> float:
         th, tw, my, mx, tm_unit, ds2 = self._get_keycap_ncc(ch)
@@ -258,7 +266,10 @@ class BurstVision:
         return float((dots[valid] / norms[valid]).max())
 
     def _get_scaled_pause(self, ch: int) -> Tuple[np.ndarray, bool]:
-        if self._scaled_pause_key != ch or self._scaled_pause is None:
+        cached = self._scaled_pause_cache.get(ch)
+        if cached is None:
+            if len(self._scaled_pause_cache) >= 24:
+                self._scaled_pause_cache.clear()
             s = ch / REF_H
             downsample_2x = ch >= 900
             if downsample_2x:
@@ -268,38 +279,84 @@ class BurstVision:
                 tw = max(12, int(round(50 * s)))
                 th = max(12, int(round(48 * s)))
             tmpl = cv2.resize(self._pause_base, (tw, th), interpolation=cv2.INTER_AREA)
-            self._scaled_pause = (tmpl, downsample_2x)
-            self._scaled_pause_key = ch
-        return self._scaled_pause
+            cached = (tmpl, downsample_2x)
+            self._scaled_pause_cache[ch] = cached
+        return cached
+
+    @staticmethod
+    def _clamp_ui_scale(u: float) -> float:
+        return max(UI_SCALE_MIN, min(UI_SCALE_MAX, float(u)))
+
+    @staticmethod
+    def _right_ui_geom(full_cw: int, full_ch: int, strip_x0: int, u: float) -> Dict[str, float]:
+        """Compute continuous right-side burst UI geometry for Battle UI scale u in [0.95, 1.45]."""
+        s = full_ch / REF_H
+        su = s * u
+        return {
+            "s": s,
+            "u": u,
+            "su": su,
+            "su2": su * su,
+            "eff_ch": float(max(120, int(round(full_ch * u)))),
+            "bar_x0": full_cw - 210.0 * su - strip_x0,
+            "bar_x1": full_cw - 10.0 * su - strip_x0,
+            "bar_y0": (_RIGHT_UI_ANCHOR_Y - 518.0 * u) * s,
+            "bar_y1": (_RIGHT_UI_ANCHOR_Y - 472.0 * u) * s,
+            "badge_x0": full_cw - 245.0 * su - strip_x0,
+            "badge_x1": full_cw - 145.0 * su - strip_x0,
+            "badge_y0": (_RIGHT_UI_ANCHOR_Y - 543.0 * u) * s,
+            "badge_y1": (_RIGHT_UI_ANCHOR_Y - 453.0 * u) * s,
+            "card0_y": (_RIGHT_UI_ANCHOR_Y - 466.0 * u) * s,
+            "card_pitch": 132.5 * su,
+            "card_h": 126.0 * su,
+            "kx0": full_cw - 208.0 * su - strip_x0,
+            "kx1": full_cw - 160.0 * su - strip_x0,
+            "kdy0": 41.0 * su,
+            "kdy1": 91.0 * su,
+            "num_x0": full_cw - 180.0 * su - strip_x0,
+            "num_x1": full_cw - 134.0 * su - strip_x0,
+            "num_dy0": 84.0 * su,
+            "num_dy1": 128.0 * su,
+            "lx0": full_cw - 176.0 * su - strip_x0,
+            "lx1": full_cw - 48.0 * su - strip_x0,
+            "cd_x0": full_cw - 165.0 * su - strip_x0,
+            "cd_x1": full_cw - 60.0 * su - strip_x0,
+            "cd_dy0": 15.0 * su,
+            "cd_dy1": 110.0 * su,
+            "ctr_x0": full_cw - 158.0 * su - strip_x0,
+            "ctr_x1": full_cw - 65.0 * su - strip_x0,
+            "ctr_dy0": 34.0 * su,
+            "ctr_dy1": 90.0 * su,
+        }
 
     @staticmethod
     def get_right_strip_bounds(cw: int, ch: int) -> Tuple[int, int, int, int]:
-        """Return (x0, y0, w, h) covering pause pill, stage hex, bar, and all 5 burst cards."""
+        """Return (x0, y0, w, h) covering pause pill, stage hex, bar, and all 5 burst cards across all UI sizes."""
         s = ch / REF_H
-        strip_x0 = max(0, int(round(cw - 256 * s)))
+        strip_x0 = max(0, int(round(cw - 340 * s)))
         strip_w = max(1, cw - strip_x0)
-        strip_h = min(ch, max(1, int(round(1280 * s))))
+        strip_h = min(ch, max(1, int(round(1380 * s))))
         return strip_x0, 0, strip_w, strip_h
 
     @staticmethod
-    def get_auto_burst_roi_bounds(cw: int, ch: int) -> Tuple[int, int, int, int]:
+    def get_auto_burst_roi_bounds(cw: int, ch: int, ui_scale: float = 1.0) -> Tuple[int, int, int, int]:
         """Return (x0, y0, w, h) covering the top-left game AUTO burst button."""
-        s = ch / REF_H
-        x0 = _clamp(int(round(95 * s)), 0, max(0, cw - 1))
-        y0 = _clamp(int(round(18 * s)), 0, max(0, ch - 1))
-        x1 = _clamp(int(round(235 * s)), x0 + 1, cw)
-        y1 = _clamp(int(round(76 * s)), y0 + 1, ch)
+        su = (ch / REF_H) * max(UI_SCALE_MIN, min(UI_SCALE_MAX, float(ui_scale)))
+        x0 = _clamp(int(round(95 * su)), 0, max(0, cw - 1))
+        y0 = _clamp(int(round(18 * su)), 0, max(0, ch - 1))
+        x1 = _clamp(int(round(235 * su)), x0 + 1, cw)
+        y1 = _clamp(int(round(76 * su)), y0 + 1, ch)
         return x0, y0, max(1, x1 - x0), max(1, y1 - y0)
 
     def update_auto_burst_from_roi(self, auto_roi_bgr: Optional[np.ndarray], ch: int) -> bool:
         if auto_roi_bgr is None or auto_roi_bgr.size == 0 or ch <= 0:
             return self.last_game_auto_burst_on
-        s = ch / REF_H
+        su = (ch / REF_H) * self.ui_scale
         ahsv = cv2.cvtColor(auto_roi_bgr, cv2.COLOR_BGR2HSV)
         auto_orange = int(
             ((ahsv[:, :, 0] >= 8) & (ahsv[:, :, 0] <= 26) & (ahsv[:, :, 1] > 140) & (ahsv[:, :, 2] > 140)).sum()
         )
-        self.last_game_auto_burst_on = auto_orange >= int(round(150 * s * s))
+        self.last_game_auto_burst_on = auto_orange >= int(round(150 * su * su))
         return self.last_game_auto_burst_on
 
     def reset_portraits(self):
@@ -314,21 +371,23 @@ class BurstVision:
         self._last_portrait_diff_ts = -10.0
         self._portrait_diff_done = False
 
-    def _detect_hp_segments(self, frame_bgr: np.ndarray, s: float) -> Dict[int, Tuple[int, int, int]]:
-        """Locate bottom squad HP bars and map them by expected slot center."""
+    def _detect_hp_segments_at_scale(
+        self, frame_bgr: np.ndarray, s: float, u: float
+    ) -> Dict[int, Tuple[int, int, int]]:
         ch, cw = frame_bgr.shape[:2]
-        band_x0 = _clamp(int(round(cw * 0.5 - 450 * s)), 0, cw)
-        band_x1 = _clamp(int(round(cw * 0.5 + 450 * s)), band_x0, cw)
-        hy0 = _clamp(int(round(1370 * s)), 0, ch)
-        hy1 = _clamp(int(round(1388 * s)), hy0, ch)
+        su = s * u
+        band_x0 = _clamp(int(round(cw * 0.5 - 520 * su)), 0, cw)
+        band_x1 = _clamp(int(round(cw * 0.5 + 520 * su)), band_x0, cw)
+        hy0 = _clamp(int(round(ch - 75 * su)), 0, ch)
+        hy1 = _clamp(int(round(ch - 52 * su)), hy0, ch)
         sub = frame_bgr[hy0:hy1, band_x0:band_x1]
         if sub.size == 0:
             return {}
 
         wmask = (sub[:, :, 0] > 205) & (sub[:, :, 1] > 205) & (sub[:, :, 2] > 205)
         col_mask = wmask.mean(axis=0) >= 0.25
-        min_w = max(12, int(round(35 * s)))
-        max_w = max(30, int(round(170 * s)))
+        min_w = max(12, int(round(35 * su)))
+        max_w = max(30, int(round(170 * su)))
 
         runs: List[Tuple[int, int]] = []
         in_seg = False
@@ -348,9 +407,9 @@ class BurstVision:
                 runs.append((band_x0 + st, band_x0 + len(col_mask)))
 
         cx_mid = cw * 0.5
-        exp_centers = {idx: cx_mid + 0.5 * (off0 + off1) * s for idx, (off0, off1) in enumerate(DEFAULT_BOT_X_OFFSETS, 1)}
-        max_dist = 65.0 * s
-        y_hp = int(round(1375 * s))
+        exp_centers = {idx: cx_mid + 0.5 * (off0 + off1) * su for idx, (off0, off1) in enumerate(DEFAULT_BOT_X_OFFSETS, 1)}
+        max_dist = 65.0 * su
+        y_hp = int(round(ch - 65 * su))
 
         hp_map: Dict[int, Tuple[int, int, int]] = {}
         best_dists: Dict[int, float] = {}
@@ -368,6 +427,45 @@ class BurstVision:
                     best_dists[best_idx] = best_d
                     hp_map[best_idx] = (sx0, sx1, y_hp)
 
+        return hp_map
+
+    def _detect_hp_segments(self, frame_bgr: np.ndarray, s: float) -> Dict[int, Tuple[int, int, int]]:
+        """Locate bottom squad HP bars across continuous UI scale and refine self.ui_scale."""
+        hp_map = self._detect_hp_segments_at_scale(frame_bgr, s, self.ui_scale)
+        best_u = self.ui_scale
+        if len(hp_map) < 3:
+            for probe_u in _UI_SCALE_PROBES:
+                if abs(probe_u - self.ui_scale) < 0.04:
+                    continue
+                cand = self._detect_hp_segments_at_scale(frame_bgr, s, probe_u)
+                if len(cand) > len(hp_map):
+                    hp_map = cand
+                    best_u = probe_u
+                    if len(hp_map) >= 5:
+                        break
+        # Refine exact ui_scale from HP bar left-edge spacing (invariant to remaining HP!)
+        if len(hp_map) >= 3:
+            idxs = sorted(hp_map.keys())
+            ratios: List[float] = []
+            for a_i in range(len(idxs)):
+                for b_i in range(a_i + 1, len(idxs)):
+                    ia, ib = idxs[a_i], idxs[b_i]
+                    if (ib - ia) < 2:
+                        continue
+                    exp_span = (DEFAULT_BOT_X_OFFSETS[ib - 1][0] - DEFAULT_BOT_X_OFFSETS[ia - 1][0]) * s
+                    obs_span = hp_map[ib][0] - hp_map[ia][0]
+                    if exp_span > 10.0 and obs_span > 10.0:
+                        ratios.append(obs_span / exp_span)
+            if ratios:
+                refined_u = round(self._clamp_ui_scale(float(np.median(ratios))), 3)
+                if abs(refined_u - self.ui_scale) >= 0.015:
+                    self.ui_scale = refined_u
+                if abs(refined_u - best_u) >= 0.03:
+                    refined_map = self._detect_hp_segments_at_scale(frame_bgr, s, self.ui_scale)
+                    if len(refined_map) >= len(hp_map):
+                        hp_map = refined_map
+            elif abs(best_u - self.ui_scale) >= 0.02:
+                self.ui_scale = round(self._clamp_ui_scale(best_u), 3)
         return hp_map
 
     def update_portraits(
@@ -405,30 +503,33 @@ class BurstVision:
             elif combat_elapsed < 1.2:
                 return
 
+        su = s * self.ui_scale
+        py0 = ch - 265.0 * su
+        py1 = ch - 75.0 * su
         changed = False
         for idx in range(1, 6):
             if idx in hp_map:
                 sx0, sx1, _ = hp_map[idx]
-                x0 = sx0 - 8 * s
-                x1 = sx1 + 8 * s
+                x0 = sx0 - 8.0 * su
+                x1 = max(sx1 + 8.0 * su, x0 + 135.0 * su)
                 base_quality = 2.0
                 white_penalty = 0.15
             elif self.portraits_verified and hp_count < 3:
                 continue
             elif hp_count >= 3:
                 off0, off1 = DEFAULT_BOT_X_OFFSETS[idx - 1]
-                x0 = cx_mid + off0 * s
-                x1 = cx_mid + off1 * s
+                x0 = cx_mid + off0 * su
+                x1 = cx_mid + off1 * su
                 base_quality = 1.0
                 white_penalty = 0.15
             else:
                 off0, off1 = DEFAULT_BOT_X_OFFSETS[idx - 1]
-                x0 = cx_mid + off0 * s
-                x1 = cx_mid + off1 * s
+                x0 = cx_mid + off0 * su
+                x1 = cx_mid + off1 * su
                 base_quality = 0.5
                 white_penalty = 0.10
 
-            crop = _crop_norm(frame_bgr, x0, 1175 * s, x1, 1365 * s)
+            crop = _crop_norm(frame_bgr, x0, py0, x1, py1)
             if crop.shape[0] < 40 or crop.shape[1] < 30:
                 continue
 
@@ -545,12 +646,13 @@ class BurstVision:
         if len(self._pb_small) < 5:
             return
 
-        lx0 = full_cw - 176 * s - strip_x0
-        lx1 = full_cw - 48 * s - strip_x0
+        geom = self._right_ui_geom(full_cw, int(round(s * REF_H)), strip_x0, self.ui_scale)
+        lx0 = geom["lx0"]
+        lx1 = geom["lx1"]
         card_crops: List[np.ndarray] = []
         for card in cards:
-            y0 = (617 + 133 * card.index) * s
-            y1 = y0 + 126 * s
+            y0 = geom["card0_y"] + geom["card_pitch"] * card.index
+            y1 = y0 + geom["card_h"]
             crop = _crop_norm(strip_bgr, lx0, y0, lx1, y1)
             if crop.size == 0:
                 return
@@ -586,18 +688,16 @@ class BurstVision:
                 card.matched_slot = best_sl
                 card.match_score = round(best_v, 3)
 
-    def _find_pause_anchor_strip(
-        self, strip_bgr: np.ndarray, full_cw: int, full_ch: int, strip_x0: int
-    ) -> Optional[Tuple[int, int]]:
-        s = full_ch / REF_H
-        roi_x0 = _clamp(int(round(full_cw - 105 * s - strip_x0)), 0, strip_bgr.shape[1])
-        roi_x1 = _clamp(int(round(full_cw - 2 * s - strip_x0)), roi_x0, strip_bgr.shape[1])
-        roi_y0 = _clamp(int(round(8 * s)), 0, strip_bgr.shape[0])
-        roi_y1 = _clamp(int(round(98 * s)), roi_y0, strip_bgr.shape[0])
-        pause_roi = strip_bgr[roi_y0:roi_y1, roi_x0:roi_x1]
-        if pause_roi.size == 0:
-            return None
-        pause_tmpl, downsample_2x = self._get_scaled_pause(full_ch)
+    def _match_pause_at_scale(
+        self,
+        pause_roi: np.ndarray,
+        roi_x0: int,
+        roi_y0: int,
+        full_ch: int,
+        u: float,
+    ) -> Optional[Tuple[float, Tuple[int, int]]]:
+        eff_ch = max(120, int(round(full_ch * u)))
+        pause_tmpl, downsample_2x = self._get_scaled_pause(eff_ch)
         th, tw = pause_tmpl.shape[:2]
         roi_src = pause_roi[::2, ::2] if downsample_2x else pause_roi
         p_gray = cv2.cvtColor(roi_src, cv2.COLOR_BGR2GRAY)
@@ -623,7 +723,41 @@ class BurstVision:
         if not (dark_frac >= 0.55 and 0.03 <= bright_frac <= 0.38):
             return None
         scale_ds = 2 if downsample_2x else 1
-        return (roi_x0 + px * scale_ds, roi_y0 + py * scale_ds)
+        return float(max_val), (roi_x0 + px * scale_ds, roi_y0 + py * scale_ds)
+
+    def _find_pause_anchor_strip(
+        self, strip_bgr: np.ndarray, full_cw: int, full_ch: int, strip_x0: int
+    ) -> Optional[Tuple[int, int]]:
+        s = full_ch / REF_H
+        roi_x0 = _clamp(int(round(full_cw - 155 * s - strip_x0)), 0, strip_bgr.shape[1])
+        roi_x1 = _clamp(int(round(full_cw - 2 * s - strip_x0)), roi_x0, strip_bgr.shape[1])
+        roi_y0 = _clamp(int(round(6 * s)), 0, strip_bgr.shape[0])
+        roi_y1 = _clamp(int(round(130 * s)), roi_y0, strip_bgr.shape[0])
+        pause_roi = strip_bgr[roi_y0:roi_y1, roi_x0:roi_x1]
+        if pause_roi.size == 0:
+            return None
+
+        # Fast path: try current locked ui_scale first (zero extra cost when matched)
+        hit = self._match_pause_at_scale(pause_roi, roi_x0, roi_y0, full_ch, self.ui_scale)
+        if hit is not None:
+            return hit[1]
+
+        # Fallback: probe across Battle UI Size slider range
+        best_score = -1.0
+        best_anchor: Optional[Tuple[int, int]] = None
+        best_u = self.ui_scale
+        for probe_u in _UI_SCALE_PROBES:
+            if abs(probe_u - self.ui_scale) < 0.05:
+                continue
+            cand = self._match_pause_at_scale(pause_roi, roi_x0, roi_y0, full_ch, probe_u)
+            if cand is not None and cand[0] > best_score:
+                best_score = cand[0]
+                best_anchor = cand[1]
+                best_u = probe_u
+        if best_anchor is not None:
+            self.ui_scale = round(self._clamp_ui_scale(best_u), 3)
+            return best_anchor
+        return None
 
     def _check_in_combat_strip(self, strip_bgr: np.ndarray, full_cw: int, full_ch: int, strip_x0: int) -> bool:
         return self._find_pause_anchor_strip(strip_bgr, full_cw, full_ch, strip_x0) is not None
@@ -631,12 +765,13 @@ class BurstVision:
     def _extract_timer_patch(
         self, strip_bgr: np.ndarray, pause_x: int, pause_y: int, s: float
     ) -> Optional[np.ndarray]:
+        su = s * self.ui_scale
         crop = _crop_norm(
             strip_bgr,
-            pause_x - 80 * s,
-            pause_y + 10 * s,
-            pause_x - 14 * s,
-            pause_y + 40 * s,
+            pause_x - 80 * su,
+            pause_y + 10 * su,
+            pause_x - 14 * su,
+            pause_y + 40 * su,
         )
         if crop.shape[0] < 8 or crop.shape[1] < 16:
             return None
@@ -659,14 +794,20 @@ class BurstVision:
     def _detect_portraits_changed(self, frame_bgr: np.ndarray, s: float) -> bool:
         if not self.portraits_verified or len(self._pb_small) < 5:
             return False
+        ch = frame_bgr.shape[0]
         hp_map = self._detect_hp_segments(frame_bgr, s)
         if len(hp_map) < 4:
             return False
+        su = s * self.ui_scale
+        py0 = ch - 265.0 * su
+        py1 = ch - 75.0 * su
         changed_slots = 0
         for idx, (sx0, sx1, _) in hp_map.items():
             if idx not in self._pb_small:
                 continue
-            crop = _crop_norm(frame_bgr, sx0 - 8 * s, 1175 * s, sx1 + 8 * s, 1365 * s)
+            x0 = sx0 - 8.0 * su
+            x1 = max(sx1 + 8.0 * su, x0 + 135.0 * su)
+            crop = _crop_norm(frame_bgr, x0, py0, x1, py1)
             if crop.shape[0] < 40 or crop.shape[1] < 30:
                 continue
             cur = cv2.resize(crop, (68, 95), interpolation=cv2.INTER_AREA)
@@ -691,6 +832,54 @@ class BurstVision:
             if (0.65 * tm + 0.35 * hcorr) < 0.42:
                 changed_slots += 1
         return changed_slots >= 2
+
+    def _estimate_ui_scale_from_bar_strip(
+        self, strip_bgr: np.ndarray, full_cw: int, full_ch: int, strip_x0: int
+    ) -> Optional[float]:
+        """Locate the horizontal burst stage progress bar in the right strip to estimate continuous ui_scale."""
+        s = full_ch / REF_H
+        rx0 = _clamp(int(round(full_cw - 155 * s - strip_x0)), 0, strip_bgr.shape[1])
+        rx1 = _clamp(int(round(full_cw - 16 * s - strip_x0)), rx0, strip_bgr.shape[1])
+        ry0 = _clamp(int(round(350 * s)), 0, strip_bgr.shape[0])
+        ry1 = _clamp(int(round(620 * s)), ry0, strip_bgr.shape[0])
+        roi = strip_bgr[ry0:ry1, rx0:rx1]
+        if roi.shape[0] < 10 or roi.shape[1] < 20:
+            return None
+        step = 2 if full_ch >= 900 else 1
+        hsv = cv2.cvtColor(roi[::step, ::step], cv2.COLOR_BGR2HSV)
+        h_ch = hsv[:, :, 0]
+        s_ch = hsv[:, :, 1]
+        v_ch = hsv[:, :, 2]
+        m_g = (h_ch >= 45) & (h_ch <= 85) & (s_ch > 120) & (v_ch > 120)
+        m_y = (h_ch >= 15) & (h_ch <= 35) & (s_ch > 140) & (v_ch > 150)
+        m_r = ((h_ch <= 8) | (h_ch >= 172)) & (s_ch > 150) & (v_ch > 120)
+        m_fb = (h_ch >= 150) & (h_ch <= 174) & (s_ch > 140) & (v_ch > 160)
+
+        roi_w = float(hsv.shape[1])
+        min_cols = max(12.0, roi_w * 0.62)
+        max_band_h = max(16.0, 20.0 * s)
+        best_score = 0.0
+        best_y_px: Optional[float] = None
+        for m in (m_g, m_y, m_r, m_fb):
+            row_cnt = m.sum(axis=1)
+            hit_rows = np.nonzero(row_cnt >= min_cols)[0]
+            if hit_rows.size == 0:
+                continue
+            # Burst progress bar is a thin, near-100%-wide horizontal stripe (<= 20*s tall)
+            splits = np.where(np.diff(hit_rows) > 2)[0] + 1
+            for grp in np.split(hit_rows, splits):
+                band_h_px = (int(grp[-1]) - int(grp[0]) + 1) * step
+                if band_h_px > max_band_h:
+                    continue
+                peak_fill = float(row_cnt[grp].max()) / max(1.0, roi_w)
+                if peak_fill > best_score:
+                    best_score = peak_fill
+                    best_y_px = ry0 + float(grp.mean()) * step
+        if best_y_px is None:
+            return None
+        y_1440 = best_y_px / s
+        est_u = (_RIGHT_UI_ANCHOR_Y - y_1440) / 495.0
+        return round(self._clamp_ui_scale(est_u), 3)
 
     def _analyze_right_region(
         self,
@@ -737,24 +926,74 @@ class BurstVision:
                 self._last_timer_extract_ts = now
             return tp
 
-        # 1. Check Full Burst magenta bar FIRST
-        bar_roi = _crop_norm(
-            strip_bgr,
-            full_cw - 200 * s - strip_x0,
-            565 * s,
-            full_cw - 10 * s - strip_x0,
-            605 * s,
-        )
-        fb_cnt = 0
-        bhsv = None
-        if bar_roi.size > 0:
-            bhsv = cv2.cvtColor(bar_roi, cv2.COLOR_BGR2HSV)
-            fb_cnt = int(
-                ((bhsv[:, :, 0] >= 150) & (bhsv[:, :, 0] <= 174) & (bhsv[:, :, 1] > 140) & (bhsv[:, :, 2] > 160)).sum()
-            )
+        def _eval_right_at_scale(u_val: float):
+            g = self._right_ui_geom(full_cw, full_ch, strip_x0, u_val)
+            su2 = g["su2"]
+            eff_ch = int(g["eff_ch"])
 
-        if fb_cnt >= 140.0 * s2:
-            fb_ratio = min(1.0, max(0.0, fb_cnt / (1710.0 * s2)))
+            bar_roi = _crop_norm(strip_bgr, g["bar_x0"], g["bar_y0"], g["bar_x1"], g["bar_y1"])
+            fb_c = 0
+            bhsv_l = None
+            if bar_roi.size > 0:
+                bhsv_l = cv2.cvtColor(bar_roi, cv2.COLOR_BGR2HSV)
+                fb_c = int(
+                    ((bhsv_l[:, :, 0] >= 150) & (bhsv_l[:, :, 0] <= 174) & (bhsv_l[:, :, 1] > 140) & (bhsv_l[:, :, 2] > 160)).sum()
+                )
+            if fb_c >= 140.0 * su2:
+                return g, fb_c, bhsv_l, [], 0, 0, 0
+
+            pres: List[Tuple[int, float, float]] = []
+            for i in range(5):
+                y0 = g["card0_y"] + g["card_pitch"] * i
+                kroi = _crop_norm(strip_bgr, g["kx0"], y0 + g["kdy0"], g["kx1"], y0 + g["kdy1"])
+                if kroi.size == 0:
+                    continue
+                score = self._match_keycap_fast(kroi, eff_ch)
+                if score >= 0.40:
+                    pres.append((i, y0, score))
+
+            badge_roi = _crop_norm(strip_bgr, g["badge_x0"], g["badge_y0"], g["badge_x1"], g["badge_y1"])
+            hg = hy = hr = 0
+            if badge_roi.size > 0:
+                shsv = cv2.cvtColor(badge_roi, cv2.COLOR_BGR2HSV)
+                hg = int(((shsv[:, :, 0] >= 45) & (shsv[:, :, 0] <= 85) & (shsv[:, :, 1] > 120) & (shsv[:, :, 2] > 120)).sum())
+                hy = int(((shsv[:, :, 0] >= 15) & (shsv[:, :, 0] <= 35) & (shsv[:, :, 1] > 140) & (shsv[:, :, 2] > 150)).sum())
+                hr = int((((shsv[:, :, 0] <= 8) | (shsv[:, :, 0] >= 172)) & (shsv[:, :, 1] > 150) & (shsv[:, :, 2] > 120)).sum())
+            return g, fb_c, bhsv_l, pres, hg, hy, hr
+
+        # 1-3. Evaluate at locked self.ui_scale (zero extra cost on hot path!)
+        geom, fb_cnt, bhsv, present, hex_g, hex_y, hex_r = _eval_right_at_scale(self.ui_scale)
+
+        # Auto-calibrate ui_scale from horizontal burst bar position if current scale saw neither FB nor cards
+        if (
+            fb_cnt < 140.0 * geom["su2"]
+            and not present
+            and (now <= 0.0 or (now - self._last_scale_scan_ts) >= 0.25)
+        ):
+            if now > 0.0:
+                self._last_scale_scan_ts = now
+            est_u = self._estimate_ui_scale_from_bar_strip(strip_bgr, full_cw, full_ch, strip_x0)
+            if est_u is not None and abs(est_u - self.ui_scale) >= 0.035:
+                cand_geom, cand_fb, cand_bhsv, cand_pres, cand_hg, cand_hy, cand_hr = _eval_right_at_scale(est_u)
+                if (
+                    cand_fb >= 140.0 * cand_geom["su2"]
+                    or len(cand_pres) > len(present)
+                    or max(cand_hg, cand_hy, cand_hr) > max(hex_g, hex_y, hex_r) + 300.0 * cand_geom["su2"]
+                ):
+                    self.ui_scale = round(self._clamp_ui_scale(est_u), 3)
+                    geom, fb_cnt, bhsv, present, hex_g, hex_y, hex_r = (
+                        cand_geom,
+                        cand_fb,
+                        cand_bhsv,
+                        cand_pres,
+                        cand_hg,
+                        cand_hy,
+                        cand_hr,
+                    )
+
+        su2 = geom["su2"]
+        if fb_cnt >= 140.0 * su2:
+            fb_ratio = min(1.0, max(0.0, fb_cnt / (1710.0 * su2)))
             return FrameAnalysis(
                 in_combat=True,
                 game_auto_burst_on=game_auto_burst_on,
@@ -769,37 +1008,9 @@ class BurstVision:
                 portraits_changed=portraits_changed,
             )
 
-        # 2. Always scan all 5 burst card keycap rings first (2x vectorized masked NCC)
-        present: List[Tuple[int, float, float]] = []
-        kx0 = full_cw - 206 * s - strip_x0
-        kx1 = full_cw - 162 * s - strip_x0
-        for i in range(5):
-            y0 = (617 + 133 * i) * s
-            kroi = _crop_norm(strip_bgr, kx0, y0 + 42 * s, kx1, y0 + 88 * s)
-            if kroi.size == 0:
-                continue
-            score = self._match_keycap_fast(kroi, full_ch)
-            if score >= 0.40:
-                present.append((i, y0, score))
-
-        # 3. Hexagon badge color counts
-        badge_roi = _crop_norm(
-            strip_bgr,
-            full_cw - 240 * s - strip_x0,
-            540 * s,
-            full_cw - 150 * s - strip_x0,
-            630 * s,
-        )
-        hex_g = hex_y = hex_r = 0
-        if badge_roi.size > 0:
-            shsv = cv2.cvtColor(badge_roi, cv2.COLOR_BGR2HSV)
-            hex_g = int(((shsv[:, :, 0] >= 45) & (shsv[:, :, 0] <= 85) & (shsv[:, :, 1] > 120) & (shsv[:, :, 2] > 120)).sum())
-            hex_y = int(((shsv[:, :, 0] >= 15) & (shsv[:, :, 0] <= 35) & (shsv[:, :, 1] > 140) & (shsv[:, :, 2] > 150)).sum())
-            hex_r = int((((shsv[:, :, 0] <= 8) | (shsv[:, :, 0] >= 172)) & (shsv[:, :, 1] > 150) & (shsv[:, :, 2] > 120)).sum())
-
         if not present:
             best_hex = max(hex_g, hex_y, hex_r)
-            if best_hex < 600.0 * s2:
+            if best_hex < 600.0 * su2:
                 stage = "IDLE"
             elif hex_g == best_hex:
                 stage = "B1"
@@ -821,50 +1032,48 @@ class BurstVision:
                 portraits_changed=portraits_changed,
             )
 
-        # 4. White-flash-proof stage classification: combine hex + bar + card bottom-left numeral colors
+        # 4. Authoritative stage classification from ONLY hexagon badge + burst progress bar.
+        # Never use card bottom-left numerals (dual/all-stage Nikkes like Rapi: Red Hood display red III during B1).
+        # If the badge+bar is momentarily washed out by a 1-2 frame white flash, hold as IDLE until color returns.
         bar_g = bar_y = bar_r = 0
         if bhsv is not None:
             bar_g = int(((bhsv[:, :, 0] >= 45) & (bhsv[:, :, 0] <= 85) & (bhsv[:, :, 1] > 120) & (bhsv[:, :, 2] > 120)).sum())
             bar_y = int(((bhsv[:, :, 0] >= 15) & (bhsv[:, :, 0] <= 35) & (bhsv[:, :, 1] > 140) & (bhsv[:, :, 2] > 150)).sum())
             bar_r = int((((bhsv[:, :, 0] <= 8) | (bhsv[:, :, 0] >= 172)) & (bhsv[:, :, 1] > 150) & (bhsv[:, :, 2] > 120)).sum())
 
-        max_cg = max_cy = max_cr = 0
-        cx0 = full_cw - 178 * s - strip_x0
-        cx1 = full_cw - 136 * s - strip_x0
-        red_cap = int(round(600.0 * s2))
-        for _, y0, _ in present:
-            num_roi = _crop_norm(strip_bgr, cx0, y0 + 84 * s, cx1, y0 + 125 * s)
-            if num_roi.size == 0:
-                continue
-            chsv = cv2.cvtColor(num_roi, cv2.COLOR_BGR2HSV)
-            cg = int(((chsv[:, :, 0] >= 42) & (chsv[:, :, 0] <= 88) & (chsv[:, :, 1] > 120) & (chsv[:, :, 2] > 100)).sum())
-            cy = int(((chsv[:, :, 0] >= 14) & (chsv[:, :, 0] <= 36) & (chsv[:, :, 1] > 130) & (chsv[:, :, 2] > 130)).sum())
-            cr = min(red_cap, int((((chsv[:, :, 0] <= 10) | (chsv[:, :, 0] >= 170)) & (chsv[:, :, 1] > 140) & (chsv[:, :, 2] > 100)).sum()))
-            if cg > max_cg:
-                max_cg = cg
-            if cy > max_cy:
-                max_cy = cy
-            if cr > max_cr:
-                max_cr = cr
-
-        s1 = hex_g + 0.5 * bar_g + 4.0 * max_cg
-        s2_sc = hex_y + 0.5 * bar_y + 4.0 * max_cy
-        s3 = hex_r + 0.5 * bar_r + 4.0 * max_cr
-        if s1 >= s2_sc and s1 >= s3:
+        hb1 = hex_g + bar_g
+        hb2 = hex_y + bar_y
+        hb3 = hex_r + bar_r
+        hb_sorted = sorted((hb1, hb2, hb3), reverse=True)
+        if hb_sorted[0] < 220.0 * su2 or hb_sorted[1] >= 0.60 * hb_sorted[0]:
+            return FrameAnalysis(
+                in_combat=True,
+                game_auto_burst_on=game_auto_burst_on,
+                stage="IDLE",
+                fb_ratio=0.0,
+                cards=[],
+                has_slide_gap=False,
+                portraits_ready=portraits_ready,
+                portraits_verified=self.portraits_verified,
+                stage_counts={"B1": hex_g, "B2": hex_y, "B3": hex_r, "FB": fb_cnt},
+                timer_patch=_maybe_timer_patch(hot_stage=False),
+                portraits_changed=portraits_changed,
+            )
+        if hb1 >= hb2 and hb1 >= hb3:
             stage = "B1"
-        elif s2_sc >= s3:
+        elif hb2 >= hb3:
             stage = "B2"
         else:
             stage = "B3"
 
         # 5. Build BurstCard objects + CD detection
         cards: List[BurstCard] = []
-        cd_x0 = full_cw - 165 * s - strip_x0
-        cd_x1 = full_cw - 60 * s - strip_x0
-        ctr_x0 = full_cw - 158 * s - strip_x0
-        ctr_x1 = full_cw - 65 * s - strip_x0
+        cd_x0 = geom["cd_x0"]
+        cd_x1 = geom["cd_x1"]
+        ctr_x0 = geom["ctr_x0"]
+        ctr_x1 = geom["ctr_x1"]
         for i, y0, sc in present:
-            card_inner = _crop_norm(strip_bgr, cd_x0, y0 + 15 * s, cd_x1, y0 + 110 * s)
+            card_inner = _crop_norm(strip_bgr, cd_x0, y0 + geom["cd_dy0"], cd_x1, y0 + geom["cd_dy1"])
             on_cd = False
             ctr_pw = 0.0
             p90_v = 0.0
@@ -877,7 +1086,7 @@ class BurstVision:
                     p90_v = float(np.searchsorted(np.cumsum(hist), int(non_pw_v.size * 0.9)))
                 else:
                     p90_v = 0.0
-                ctr = _crop_norm(strip_bgr, ctr_x0, y0 + 34 * s, ctr_x1, y0 + 90 * s)
+                ctr = _crop_norm(strip_bgr, ctr_x0, y0 + geom["ctr_dy0"], ctr_x1, y0 + geom["ctr_dy1"])
                 ctr_s = ctr[::2, ::2]
                 ctr_pw = (
                     float(((ctr_s[:, :, 0] > 245) & (ctr_s[:, :, 1] > 245) & (ctr_s[:, :, 2] > 245)).mean())
@@ -948,7 +1157,7 @@ class BurstVision:
         if self._combat_enter_ts is None:
             self._combat_enter_ts = now
 
-        ax, ay, aw, ah = self.get_auto_burst_roi_bounds(cw, ch)
+        ax, ay, aw, ah = self.get_auto_burst_roi_bounds(cw, ch, self.ui_scale)
         game_auto_burst_on = self.update_auto_burst_from_roi(frame_bgr[ay : ay + ah, ax : ax + aw], ch)
 
         if len(self.slot_portraits) < 5:

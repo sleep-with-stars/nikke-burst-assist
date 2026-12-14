@@ -11,7 +11,7 @@ import zipfile
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional, Tuple
 
-APP_VERSION = "v1.0.4"
+APP_VERSION = "v1.0.5"
 GITHUB_REPO = "sleep-with-stars/nikke-burst-assist"
 RELEASES_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 RELEASES_LATEST_WEB_URL = f"https://github.com/{GITHUB_REPO}/releases/latest"
