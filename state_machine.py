@@ -367,9 +367,15 @@ class BurstRotationEngine:
                         else:
                             self._resume_first_patch = analysis.timer_patch
                             self._resume_first_patch_ts = now
-                elif self._resume_enter_ts is not None and (now - self._resume_enter_ts) >= 1.2:
-                    self._awaiting_resume_check = False
-                    self._log("resume", f"恢复战斗（计时读数超时，保留第 {self.round_num} 轮）")
+                elif self._resume_enter_ts is not None and (now - self._resume_enter_ts) >= 6.0:
+                    if self._gap_duration_s >= 8.0:
+                        self._reset_battle_state_locked(
+                            invalidate_portraits=True,
+                            reason=f"脱战 {self._gap_duration_s:.1f}s 后重进战斗（计时读数超时），自动归零至第 1 轮",
+                        )
+                    else:
+                        self._awaiting_resume_check = False
+                        self._log("resume", f"恢复战斗（计时读数超时，保留第 {self.round_num} 轮）")
 
             if not self._awaiting_resume_check:
                 if self._last_combat_ts is not None:
@@ -484,8 +490,8 @@ class BurstRotationEngine:
                 if analysis.has_slide_gap:
                     self.last_block_reason = "slide_gap"
                     return None
-                chosen = next((c for c in analysis.cards if not c.on_cd), None)
-                if chosen is None:
+                avail_cards = [c for c in analysis.cards if not c.on_cd]
+                if not avail_cards:
                     self._target_was_cd = True
                     self.last_block_reason = "all_cd"
                     return None
@@ -494,6 +500,12 @@ class BurstRotationEngine:
                     self.stage_fired_count = 0
                     self.stage_locked = False
                     self._slow_retry_logged = False
+                if self.stage_fired_count >= 3 and len(avail_cards) >= 2:
+                    pick_idx = ((self.stage_fired_count - 3) // 2 + 1) % len(avail_cards)
+                    chosen = avail_cards[pick_idx]
+                    is_fallback = pick_idx != 0
+                else:
+                    chosen = avail_cards[0]
             else:
                 matched = next((c for c in analysis.cards if c.matched_slot == target_slot), None)
                 if matched is not None:
@@ -505,7 +517,22 @@ class BurstRotationEngine:
                             self.stage_fired_count = 0
                             self.stage_locked = False
                             self._slow_retry_logged = False
-                        chosen = matched
+                        if (
+                            self.stage_fired_count >= 5
+                            and bool(self.config.get("fallback_if_unavailable", True))
+                        ):
+                            alt_cards = [c for c in analysis.cards if not c.on_cd and c.key != matched.key]
+                            if alt_cards:
+                                alt_idx = ((self.stage_fired_count - 5) // 2) % (len(alt_cards) + 1)
+                                if alt_idx < len(alt_cards):
+                                    chosen = alt_cards[alt_idx]
+                                    is_fallback = True
+                                else:
+                                    chosen = matched
+                            else:
+                                chosen = matched
+                        else:
+                            chosen = matched
                     elif analysis.has_slide_gap:
                         self._target_was_cd = True
                         self.last_block_reason = "slide_gap"

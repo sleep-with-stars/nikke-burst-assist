@@ -518,6 +518,51 @@ def run_check(app_dir: Path, bundle_dir: Optional[Path] = None) -> int:
     cmd_r3 = eng.step(an_b2, now=5.0)
     assert cmd_r3 is not None and cmd_r3["key"] == "D" and cmd_r3["slot"] == 5
 
+    # Long ESC pause (e.g. 5 min) preserves round when timer matches, while >=8s lobby re-entry timeout (>=2.5s) resets
+    eng_rst = BurstRotationEngine(test_cfg)
+    eng_rst.round_num = 4
+    eng_rst._battle_active = True
+    t_patch = np.zeros((24, 52), dtype=np.uint8)
+    t_patch[4:20, 6:12] = 220
+    t_patch[4:20, 16:22] = 220
+    t_patch[4:20, 28:34] = 220
+    t_patch[4:20, 40:46] = 220
+    eng_rst._recent_timer_patches.append((10.0, t_patch))
+    an_out = FrameAnalysis(in_combat=False, stage="NONE")
+    eng_rst.step(an_out, now=20.0)
+    eng_rst.step(an_out, now=320.0)  # 5-minute ESC pause -> still preserved!
+    assert eng_rst.round_num == 4
+    an_idle_t = FrameAnalysis(in_combat=True, stage="IDLE", portraits_ready=True, timer_patch=t_patch)
+    eng_rst.step(an_idle_t, now=320.1)
+    eng_rst.step(an_idle_t, now=320.25)  # same timer -> resume round 4
+    assert eng_rst.round_num == 4
+
+    eng_rst2 = BurstRotationEngine(test_cfg)
+    eng_rst2.round_num = 5
+    eng_rst2._battle_active = True
+    eng_rst2._recent_timer_patches.append((10.0, t_patch))
+    eng_rst2.step(an_out, now=100.0)
+    eng_rst2.step(an_out, now=112.0)
+    eng_rst2.step(an_idle, now=112.1)  # re-enter with unreadable timer
+    eng_rst2.step(an_idle, now=118.2)  # >=6.0s timeout after >=8s gap -> reset to round 1
+    assert eng_rst2.round_num == 1
+
+    # Unresponsive first card auto-rotation (e.g. boss red light hiding CD on card A)
+    cfg_any = copy.deepcopy(test_cfg)
+    cfg_any["presets"][0]["rotations"]["B3"] = []
+    eng_rot = BurstRotationEngine(cfg_any)
+    b3_red = [
+        BurstCard(index=0, key="A", score=0.7, on_cd=False, matched_slot=3, match_score=1.0),
+        BurstCard(index=1, key="S", score=0.75, on_cd=False, matched_slot=4, match_score=1.0),
+    ]
+    an_b3_red = FrameAnalysis(in_combat=True, stage="B3", cards=b3_red, portraits_ready=True)
+    keys_fired = []
+    for k_i in range(4):
+        c_hit = eng_rot.step(an_b3_red, now=1.0 + k_i * 0.10)
+        assert c_hit is not None
+        keys_fired.append(c_hit["key"])
+    assert keys_fired == ["A", "A", "A", "S"], f"Expected ['A','A','A','S'], got {keys_fired}"
+
     # CD wait > 3s -> instant Frame-1 wake-up fire
     an_cd = FrameAnalysis(
         in_combat=True,

@@ -77,11 +77,11 @@ def main() -> int:
                 pass
 
     parser = argparse.ArgumentParser(description="Build portable Windows release package")
-    parser.add_argument("--version", default="v1.0.5", help="Release version tag (e.g. v1.0.5)")
+    parser.add_argument("--version", default="v1.0.6", help="Release version tag (e.g. v1.0.5)")
     parser.add_argument("--skip-check", action="store_true", help="Skip running built exe --check")
     args = parser.parse_args()
 
-    version = str(args.version).strip() or "v1.0.5"
+    version = str(args.version).strip() or "v1.0.6"
     repo_root = Path(__file__).resolve().parent.parent
     dist_dir = repo_root / "dist"
     build_dir = repo_root / "build"
@@ -180,9 +180,9 @@ def main() -> int:
     notes = (
         f"## NIKKE PC 爆裂轴助手 {version}（免安装绿色版）\n\n"
         f"### 本版更新内容\n"
-        f"- **升级不再丢失配队预设**：移除压缩包外层默认 `config.json`，绿色版配置独立保存于 `%APPDATA%\\NIKKE-Burst-Assist\\config.json`，首次启动自动迁移旧文件夹内的 `config.json`，网页端同步新增「导出配置 / 导入配置」按钮；\n"
-        f"- **支持一键自动更新**：检测到新版时在弹窗或网页端点击确认即可自动下载、校验 SHA256、覆盖程序并重启（自动保留全部配队预设，下载失败自动回退手动下载页）；\n"
-        f"- 包含全部 `v1.0.3` 能力：ESC 暂停防误归零、低功耗窄条巡检与 2× 向量化键帽加速。\n\n"
+        f"- **修复回大厅 / 异拦重进不重置轮次**：延长重进战斗后的计时校验等待至 6 秒（避开开局入场动画遮挡），脱战 ≥8 秒后若仍读不到计时默认归零第 1 轮；无论按 ESC 暂停多久，恢复后只要计时一致依然保留当前轮次；\n"
+        f"- **新增强红光 / 特效遮挡自动切卡兜底**：在「任意可用」或兜底模式下，若同一张卡连续重试 3 次（约 240ms）仍未切出当前阶段（如死神红光盖住 CD 数字导致误判可用），自动轮换按下一张可用卡，避免卡住 1.5 秒以上；\n"
+        f"- 包含全部 `v1.0.5` 能力：战斗 UI 大小连续滑块自适应、纯六边形+进度条阶段判定（防拉毗闪白帧误判 B3）、全爆裂 ESC 暂停防重复 +1、模式防回退与一键自动更新。\n\n"
         f"> **老版本升级提示**：若当前使用的是 `v1.0.0 ~ v1.0.3`，下载本压缩包后**直接解压覆盖原文件夹**即可自动保留全部预设（从本版起以后升级均可一键自动更新或任意目录解压继承）。\n\n"
         f"### 小白快速使用（无需安装 Python）\n"
         f"1. 下载下方附件中的 `{zip_path.name}` 并**完整解压**到单独文件夹；\n"
